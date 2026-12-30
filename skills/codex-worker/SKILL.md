@@ -23,6 +23,7 @@ description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例�
 2. **工具与沙箱前置检查**：`review`（`--sandbox read-only`）仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与当前任务边界冲突的写入型工具（尤其是 Unity MCP 必须只留给 Antigravity）。
 3. **记录基线**：结束主控自身对仓库的所有写入并确认无其他写入者。记录当前分支、`HEAD`、已暂存/未暂存改动和未跟踪文件；若本轮允许修改的文件已有未提交改动，先明确边界或在项目外备份只读基线（Git 摘要无法单独证明已有脏文件或被忽略文件未被改写）。
 4. **编写项目外任务书**：在系统临时目录（或项目外目录）创建 UTF-8 任务文件（`.md`），明确写出：
+   - **首行简短语义标题**（`# <核心主题>`，6～24 字），或在调用 `run.mjs` 时显式传 `--title "<核心主题>"`，确保 `transcript.md` 与 `monitor.mjs` 看板直接显示清晰主题而非模板开头；
    - 目标与必要背景；
    - **明确允许修改/创建的仓库相对路径列表**（写模式未列路径时 Codex 必须返回 `blocked`）；
    - 接口约束与禁止事项（按下方项目类型补充专项禁令）；
@@ -55,7 +56,7 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
 ```
 
 - **默认前台阻塞模式（推荐）**：在 Antigravity `run_command` 中直接执行，脚本保持前台阻塞直到直接子进程退出、完成有界日志排空、落盘 `transcript.md` 与 `exit.json` 并按安全策略释放 `active.lock`，随后向 stdout 输出包含 `exit.json` 字段与解析后 `result` 的完整 JSON。前台默认开启 `--progress=auto` 将脱敏后的实时进度打印到 `stderr`（不污染 `stdout` JSON），方便用户随时展开后台任务查看直播；若宿主支持异步后台任务（如 Antigravity 终端超时转后台），可在完成后自动唤醒。
-- **过程透明约定**：Antigravity 派单前应向用户简要说明本轮交给 Codex 的目标与可写文件范围；收单后在汇报中附带可点击的 `transcript_path`（`transcript.md`）链接，方便用户随时审阅完整来回。
+- **过程透明约定**：Antigravity 派单前应向用户简要说明本轮交给 Codex 的目标与可写文件范围，并始终为新任务指定简短核心主题（`--title "<核心主题>"` 或任务书首行 `# <核心主题>`）；收单后在汇报中附带可点击的 `transcript_path`（`transcript.md`）链接，方便用户随时审阅完整来回。
 - **手动后台模式**：仅在人工终端操作需要立即返回时追加 `--detach`，脚本立即输出 `{ id, dir, runner_pid, detached: true }`。
 - **失败任务续接**：默认仅允许续接 `integrity_ok === true` 的上一轮记录；确需从异常中断的线程恢复时，主控须先核查日志并显式传入 `--allow-failed-resume`。
 - **动态模型跟随、推理强度分级（`--tier`）与子代理策略**：

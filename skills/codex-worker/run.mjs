@@ -72,11 +72,29 @@ function writeProgressLine(enabled, line) {
     }
 }
 
+function extractTaskTitle(taskText) {
+    const clean = stripControlChars(String(taskText || ''));
+    for (const rawLine of clean.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const h1 = /^#\s+(.+)$/.exec(line);
+        if (h1) {
+            const candidate = h1[1].trim();
+            if (candidate && !/^跨账号\s*\/\s*中断任务无缝交接书/.test(candidate)) {
+                return safeOneLine(candidate, 80);
+            }
+        }
+        break;
+    }
+    return null;
+}
+
 function buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result }) {
     const parts = [];
-    parts.push(`# Codex Worker 运行实录\n`);
+    parts.push(`# ${out.title ? safeOneLine(out.title, 100) : 'Codex Worker 运行实录'}\n`);
     parts.push([
         `- **运行 ID**：\`${out.id}\``,
+        ...(out.title ? [`- **任务主题**：${safeOneLine(out.title, 120)}`] : []),
         `- **线程 ID**：${out.thread_id ? `\`${out.thread_id}\`` : '（未建立）'}`,
         `- **上一轮 ID**：${out.previous_run_id ? `\`${out.previous_run_id}\`` : '（首轮）'}`,
         ...(out.handoff_from_run_id ? [`- **换号交接来源**：\`${out.handoff_from_run_id}\``] : []),
@@ -570,6 +588,7 @@ function parseArgs(argv) {
     let progress = 'auto';
     let tier = null;
     let account = null;
+    let title = null;
     let model = null;
     let reasoning = null;
     let profile = null;
@@ -604,6 +623,9 @@ function parseArgs(argv) {
         } else if (!optionsEnded && (arg === '--account' || arg.startsWith('--account='))) {
             account = readOptVal(arg, '--account', idxRef);
             assert(account && !/[\s\0]/.test(account), `Invalid --account name: ${account}`);
+        } else if (!optionsEnded && (arg === '--title' || arg.startsWith('--title='))) {
+            title = safeOneLine(readOptVal(arg, '--title', idxRef), 80);
+            assert(title.length > 0, '--title must not be empty');
         } else if (!optionsEnded && (arg === '--model' || arg.startsWith('--model='))) {
             model = readOptVal(arg, '--model', idxRef);
             assert(model && !/[\s\0]/.test(model), `Invalid --model value: ${model}`);
@@ -629,14 +651,14 @@ function parseArgs(argv) {
     if (positional[0] === 'handoff') {
         assert(positional.length === 2 || positional.length === 3,
             'Usage: node run.mjs [--allow-worktree] handoff RUN_UUID [OUT_FILE]');
-        assert(!detach && !allowFailedResume && !tier && !account && !model && !reasoning && !profile && !handoffFrom,
+        assert(!detach && !allowFailedResume && !tier && !account && !title && !model && !reasoning && !profile && !handoffFrom,
             'handoff only supports --allow-worktree');
         return { kind: 'handoff', allowWorktree, runId: positional[1], outFile: positional[2] || null };
     }
 
     const [mode, task, previous, ...extra] = positional;
     assert(VALID_MODES.has(mode) && task && !extra.length,
-        'Usage: node run.mjs [--detach] [--allow-worktree] [--allow-failed-resume] [--progress=auto|on|off] [--tier light|standard|deep] [--account NAME] [--model M] [--reasoning|--effort low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs [--allow-worktree] handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
+        'Usage: node run.mjs [--detach] [--allow-worktree] [--allow-failed-resume] [--progress=auto|on|off] [--title TEXT] [--tier light|standard|deep] [--account NAME] [--model M] [--reasoning|--effort low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs [--allow-worktree] handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
     assert(!(handoffFrom && previous !== undefined),
         '--handoff-from starts a fresh thread and cannot be combined with PREVIOUS_RUN_UUID resume');
 
@@ -660,7 +682,7 @@ function parseArgs(argv) {
         assert(!isInsideOrEqual(root, resolveNearestRealpath(codexHome)),
             `CODEX_HOME must be outside the repository: ${codexHome}`);
     }
-    return { kind: 'run', detach, allowFailedResume, allowWorktree, progress, tier, account, model, reasoning, profile, codexHome, handoffFrom, mode, task, previous };
+    return { kind: 'run', detach, allowFailedResume, allowWorktree, progress, tier, account, title, model, reasoning, profile, codexHome, handoffFrom, mode, task, previous };
 }
 
 function writeAllSync(fd, buf) {
@@ -726,6 +748,7 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
         head_after: null,
         mode: cfg.mode,
         launcher_kind: launcherKind,
+        title: cfg.title || null,
         tier: cfg.tier || null,
         account: cfg.account || null,
         model: cfg.model || null,
@@ -1113,6 +1136,7 @@ if (cmd.kind === 'dir') {
         }
         const spec = read(cmd.task);
         assert(spec.trim() && !spec.includes('\0'), 'Expected a non-empty UTF-8 task file');
+        const resolvedTitle = cmd.title || extractTaskTitle(spec);
 
         const resolvedCli = cli();
         const id = randomUUID();
@@ -1128,6 +1152,7 @@ if (cmd.kind === 'dir') {
             mode: cmd.mode,
             cli: resolvedCli.argv,
             launcher_kind: resolvedCli.launcher_kind,
+            ...(resolvedTitle ? { title: resolvedTitle } : {}),
             ...(cmd.tier ? { tier: cmd.tier } : {}),
             ...(cmd.account ? { account: cmd.account } : {}),
             ...(cmd.model ? { model: cmd.model } : {}),

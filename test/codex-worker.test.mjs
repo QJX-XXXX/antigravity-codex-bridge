@@ -1083,3 +1083,119 @@ process.stdin.on('end', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('run.mjs & monitor.mjs: explicit --title, H1 auto-extract, and semantic legacy title fallback (v0.3.1)', async () => {
+    const http = await import('node:http');
+    const { createMonitorServer } = await import('../scripts/monitor.mjs');
+    const tmp = makeTempDir('cw-title-');
+    let server = null;
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+
+        const mockTitle = writeMockScript(tmp, 'mock-title.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+const rIdx = args.indexOf('resume');
+const tid = rIdx !== -1 ? args[rIdx + 1] : (process.env.MOCK_TID || '12345678-1111-4222-8333-444444444444');
+const summary = process.env.MOCK_SUMMARY || '默认摘要内容';
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: tid }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review',
+        summary,
+        changed_files: [],
+        tests: [],
+        blocked_questions: [],
+        remaining: []
+    }));
+});
+`);
+
+        // 1. Explicit --title persists to stdout JSON, exit.json, and transcript.md H1
+        const t1 = path.join(tmp, 't1.md');
+        fs.writeFileSync(t1, '只读检查 task body', 'utf8');
+        const r1 = runNode(runScript, ['--title', '背包系统重构', 'review', t1], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockTitle, MOCK_TID: '11111111-aaaa-4bbb-8ccc-111111111111' })
+        });
+        assert.equal(r1.status, 0, r1.stderr);
+        const j1 = JSON.parse(r1.stdout);
+        assert.equal(j1.title, '背包系统重构');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(j1.dir, 'exit.json'), 'utf8')).title, '背包系统重构');
+        assert.ok(fs.readFileSync(j1.transcript_path, 'utf8').startsWith('# 背包系统重构\n'));
+
+        // 2. Without --title, H1 heading on line 1 is auto-extracted
+        const t2 = path.join(tmp, 't2.md');
+        fs.writeFileSync(t2, '# 支付模块评审\n\n检查边界异常。', 'utf8');
+        const r2 = runNode(runScript, ['review', t2], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockTitle, MOCK_TID: '22222222-aaaa-4bbb-8ccc-222222222222' })
+        });
+        assert.equal(r2.status, 0, r2.stderr);
+        const j2 = JSON.parse(r2.stdout);
+        assert.equal(j2.title, '支付模块评审');
+
+        // 3. Legacy run without --title or H1: boilerplate task.md falls back to result.summary
+        const t3 = path.join(tmp, 't3.md');
+        fs.writeFileSync(t3, '只读架构讨论任务（严禁修改任何文件、严禁执行 Git 写操作）：\n\n背景：长描述。', 'utf8');
+        const r3 = runNode(runScript, ['review', t3], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, {
+                CODEX_WORKER_BIN: mockTitle,
+                MOCK_TID: '33333333-aaaa-4bbb-8ccc-333333333333',
+                MOCK_SUMMARY: '明确拍板：推荐新增显式参数 --allow-worktree，默认仍只允许主工作区。'
+            })
+        });
+        assert.equal(r3.status, 0, r3.stderr);
+        const j3 = JSON.parse(r3.stdout);
+        assert.equal(j3.title, null);
+
+        // 4. Resumed Round 2 starting with 继续上一轮... keeps a clean title
+        const t4 = path.join(tmp, 't4.md');
+        fs.writeFileSync(t4, '继续上一轮只读讨论（严禁修改任何文件）：\n\n问题：确认日志字段命名。', 'utf8');
+        const r4 = runNode(runScript, ['review', t4, j3.id], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, {
+                CODEX_WORKER_BIN: mockTitle,
+                MOCK_SUMMARY: '已完成字段命名确认。'
+            })
+        });
+        assert.equal(r4.status, 0, r4.stderr);
+        const j4 = JSON.parse(r4.stdout);
+
+        const runsRoot = path.join(stateDir, 'CodexWorkerRuns');
+        const projectKey = path.basename(path.dirname(j1.dir));
+        const monitor = createMonitorServer({ runsRoot, allowedKey: projectKey, port: 0 });
+        server = monitor.server;
+        const { port } = await monitor.listen();
+
+        const data = await new Promise((resolve, reject) => {
+            http.get({
+                host: '127.0.0.1',
+                port,
+                path: '/api/projects',
+                headers: { 'X-Monitor-Token': monitor.token }
+            }, res => {
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', c => { body += c; });
+                res.on('end', () => resolve(JSON.parse(body)));
+            }).on('error', reject);
+        });
+
+        const byId = new Map(data.projects[0].runs.map(r => [r.id, r]));
+        assert.equal(byId.get(j1.id).title, '背包系统重构');
+        assert.equal(byId.get(j2.id).title, '支付模块评审');
+        assert.equal(byId.get(j3.id).title, '推荐新增显式参数 --allow-worktree，默认仍只允许主工作区');
+        assert.ok(!byId.get(j3.id).title.includes('只读架构讨论任务'));
+        assert.equal(byId.get(j4.id).title, '确认日志字段命名');
+        assert.ok(!byId.get(j4.id).title.includes('继续上一轮'));
+    } finally {
+        if (server) await new Promise(r => server.close(r));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

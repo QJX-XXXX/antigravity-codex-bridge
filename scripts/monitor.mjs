@@ -218,6 +218,67 @@ function parseEvents(baseReal, eventsPath) {
     return { items: filtered, usage, truncated: truncatedItems, totalLines };
 }
 
+const BOILERPLATE_LINE_RE = /^(?:(?:只读|继续上一轮|答复上一轮).{0,24}(?:任务|讨论|评审|复审|检查)|严禁修改|注意[:：]|请(?:先)?阅读|请重点|请作为|背景[:：]?$|[-*•]\s*`|```)/;
+const LABELED_TOPIC_RE = /^(?:主题|标题|核心目标|目标|需求|核心问题|问题|任务)\s*[:：]\s*(.+)$/;
+
+function cleanHeadline(raw, maxLen = 48) {
+    let s = stripControlChars(String(raw || ''))
+        .replace(/^#+\s*/, '')
+        .replace(/[`*_~]/g, '')
+        .replace(/（(?:严禁|注意|仅|不修改)[^）]*）/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    s = s.replace(/^(?:明确拍板[:：]\s*|结论[:：]\s*|背景[:：]\s*|目标[:：]\s*|主题[:：]\s*|需求[:：]\s*|核心问题[:：]\s*|用户提出了一个很好的质疑[——\-:：]*|现在用户提出了当前最痛的真实体验问题[——\-:：]*|我们已根据上一轮深度评审完成了\s*)/, '').trim();
+    const cut = s.search(/[。！？\n]/);
+    if (cut >= 10 && cut <= maxLen + 8) s = s.slice(0, cut);
+    s = s.replace(/[。；：:;，,]+$/, '').trim();
+    return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+function extractDisplayTitle({ explicitTitle, taskText, resultSummary, runId }) {
+    if (typeof explicitTitle === 'string' && explicitTitle.trim()) {
+        return cleanHeadline(explicitTitle, 52);
+    }
+    const cleanTask = stripControlChars(String(taskText || ''));
+    const lines = cleanTask.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+    // 1. Prefer explicit Markdown H1 heading in task.md (skip generic handoff wrapper title)
+    for (const line of lines.slice(0, 5)) {
+        const h1 = /^#\s+(.+)$/.exec(line);
+        if (h1 && !/^跨账号\s*\/\s*中断任务无缝交接书/.test(h1[1].trim())) {
+            const title = cleanHeadline(h1[1], 52);
+            if (title) return title;
+        }
+    }
+
+    // 2. Prefer explicit semantic labels (excluding 背景： so background filler doesn't beat result.summary)
+    for (const line of lines) {
+        const m = LABELED_TOPIC_RE.exec(line);
+        if (m && m[1].trim().length >= 4) {
+            const title = cleanHeadline(m[1], 48);
+            if (title) return title;
+        }
+    }
+
+    // 3. Fall back to structured result.summary headline when available
+    if (typeof resultSummary === 'string' && resultSummary.trim()) {
+        const firstLine = resultSummary.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+        const title = cleanHeadline(firstLine, 48);
+        if (title) return title;
+    }
+
+    // 4. First non-boilerplate meaningful line in task.md
+    for (const line of lines) {
+        if (BOILERPLATE_LINE_RE.test(line)) continue;
+        const title = cleanHeadline(line, 48);
+        if (title.length >= 4) return title;
+    }
+
+    // 5. Ultimate fallback
+    const first = cleanHeadline(lines[0] || '', 48);
+    return first || runId;
+}
+
 function deriveRunState(exitData, hasLockForRun, hasClaim, hasPid) {
     if (exitData) {
         if (!exitData.integrity_ok) return 'failed';
@@ -278,7 +339,7 @@ function scanProjects(runsRoot, allowedKey) {
             const claimData = safeReadJson(baseReal, path.join(runDir, 'worker.claim'));
             const pidData = safeReadJson(baseReal, path.join(runDir, 'pid.json'));
             const tidRes = safeReadBounded(baseReal, path.join(runDir, 'thread_id.txt'), 128);
-            const taskRes = safeReadBounded(baseReal, path.join(runDir, 'task.md'), 1024);
+            const taskRes = safeReadBounded(baseReal, path.join(runDir, 'task.md'), 4096);
 
             const rootStr = exitData?.root || runCfg?.root || null;
             if (!projectRootLabel && typeof rootStr === 'string') projectRootLabel = rootStr;
@@ -294,6 +355,14 @@ function scanProjects(runsRoot, allowedKey) {
 
             const startedAt = exitData?.started_at || runCfg?.started_at || claimData?.claimed_at || new Date(mtimeMs).toISOString();
             const finishedAt = exitData?.finished_at || null;
+            const taskTextSample = taskRes ? taskRes.text : '';
+            const explicitTitle = exitData?.title || runCfg?.title || null;
+            const displayTitle = extractDisplayTitle({
+                explicitTitle,
+                taskText: taskTextSample,
+                resultSummary: resultData?.summary || '',
+                runId
+            });
             const taskPreview = taskRes
                 ? stripControlChars(taskRes.text).replace(/\s+/g, ' ').trim().slice(0, 140)
                 : '';
@@ -301,6 +370,8 @@ function scanProjects(runsRoot, allowedKey) {
             runsSummary.push({
                 id: runId,
                 project_key: key,
+                title: displayTitle,
+                explicit_title: explicitTitle,
                 mode: exitData?.mode || runCfg?.mode || 'unknown',
                 branch: exitData?.branch || runCfg?.branch || null,
                 launcher_kind: exitData?.launcher_kind || runCfg?.launcher_kind || null,
@@ -391,6 +462,12 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
     return {
         id: runId,
         project_key: projectKey,
+        title: extractDisplayTitle({
+            explicitTitle: exitData?.title || runCfg?.title || null,
+            taskText: taskRes ? taskRes.text : '',
+            resultSummary: resultData?.summary || '',
+            runId
+        }),
         root_display: exitData?.root || runCfg?.root || '(unknown)',
         branch: exitData?.branch || runCfg?.branch || null,
         mode: exitData?.mode || runCfg?.mode || 'unknown',
@@ -507,7 +584,11 @@ const HTML_PAGE = String.raw`<!doctype html>
   .thread-item:hover { background: var(--panel-2); border-color: var(--border); }
   .thread-item.active { background: var(--panel-2); border-color: var(--blue); }
   .thread-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .thread-title { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread-title {
+    font-size: 13px; font-weight: 500; line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; white-space: normal;
+  }
   .meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
   main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .chat-head {
@@ -703,11 +784,14 @@ const HTML_PAGE = String.raw`<!doctype html>
     for (const [root, list] of groups.entries()) {
       list.sort((a, b) => (a.started_at || '').localeCompare(b.started_at || ''));
       const latest = list[list.length - 1];
+      const rootRun = list[0];
       const latestThreadId = [...list].reverse().find(x => x.thread_id)?.thread_id || null;
       const hasHandoff = list.some(x => Boolean(x.handoff_from_run_id));
+      const threadTitle = list.find(x => x.explicit_title)?.title || rootRun.title || latest.title || latest.id;
       threads.push({
         key: latestThreadId || ('group:' + root),
         thread_id: latestThreadId,
+        title: threadTitle,
         has_handoff: hasHandoff,
         runs: list,
         latest,
@@ -740,6 +824,15 @@ const HTML_PAGE = String.raw`<!doctype html>
     projectStats.textContent = cur ? (cur.root_display + ' · ' + cur.run_count + ' 轮记录') : '';
   }
 
+  function fmtLocalTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 19);
+    const pad = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
   function renderThreadList() {
     const cur = projects.find(p => p.key === selectedProjectKey);
     threadList.textContent = '';
@@ -760,8 +853,8 @@ const HTML_PAGE = String.raw`<!doctype html>
       top.appendChild(el('span', 'pill ' + st.cls, st.text));
       top.appendChild(el('span', 'meta', t.runs.length + ' 轮 · ' + t.latest.mode));
       btn.appendChild(top);
-      btn.appendChild(el('div', 'thread-title', t.latest.task_preview || t.latest.summary_preview || t.latest.id));
-      const ts = (t.updated_at || '').replace('T', ' ').slice(0, 19);
+      btn.appendChild(el('div', 'thread-title', t.title || t.latest.id));
+      const ts = fmtLocalTime(t.updated_at);
       btn.appendChild(el('div', 'meta', (t.thread_id ? t.thread_id.slice(0, 13) + '…' : '未建线程') + ' · ' + ts));
       btn.addEventListener('click', () => {
         selectedThreadKey = t.key;
@@ -804,8 +897,8 @@ const HTML_PAGE = String.raw`<!doctype html>
 
     const latest = details[details.length - 1];
     chatHead.style.display = 'flex';
-    chatTitle.textContent = (latest.root_display || '') + (latest.branch ? ' [' + latest.branch + ']' : '');
-    chatMeta.textContent = 'thread_id: ' + (thread.thread_id || '(未建立)') + ' · 共 ' + details.length + ' 轮';
+    chatTitle.textContent = (thread.title || latest.title || '') + (latest.branch ? '  [' + latest.branch + ']' : '');
+    chatMeta.textContent = (latest.root_display || '') + ' · thread_id: ' + (thread.thread_id || '(未建立)') + ' · 共 ' + details.length + ' 轮';
 
     copyResumeBtn.disabled = !thread.thread_id;
     copyResumeBtn.onclick = () => {
@@ -822,7 +915,7 @@ const HTML_PAGE = String.raw`<!doctype html>
       const divText = 'Round ' + (idx + 1) + ' · ' + d.mode + ' · ' + (d.launcher_kind || '?') +
         (d.model ? ' · ' + d.model : '') +
         (d.reasoning ? ' (' + d.reasoning + ')' : '') +
-        ' · ' + d.id.slice(0, 8) + (d.started_at ? ' · ' + d.started_at.replace('T', ' ').slice(0, 19) : '');
+        ' · ' + d.id.slice(0, 8) + (d.started_at ? ' · ' + fmtLocalTime(d.started_at) : '');
       card.appendChild(el('div', 'round-divider', divText));
 
       if (d.handoff_from_run_id) {

@@ -90,7 +90,7 @@ if ((Test-Path -LiteralPath $done) -and -not (Test-Path -LiteralPath $lockFile))
 ### 4. 可视化进度、对话实录与本地看板
 
 - **实时 `stderr` 进度**：前台模式默认开启 `--progress=auto`（可用 `--progress=off` 关闭，`--detach` 默认关闭），在 `stderr` 实时输出 `[codex]` / `[cmd exit=...]` 精简摘要并脱敏常见令牌，不污染 `stdout` JSON。
-- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
+- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；支持通过 `--title "<核心主题>"` 或任务书首行 `# <核心主题>` 指定主题标题，写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
 - **本地实时 Web 看板**：在仓库目录运行 `node scripts/monitor.mjs --open`（或 `--all-projects --open`），即可在浏览器实时查看多轮串联的双 Agent 对话流。
 - **终端交互回看**：非交互式 `codex exec` 会话默认不会列在 Codex 桌面客户端侧边栏，可随时用 `thread_id.txt` 原生接管：
 
@@ -119,7 +119,7 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
      ```
 
 - **实时 `stderr` 进度**：前台模式默认开启 `--progress=auto`（可用 `--progress=off` 关闭，`--detach` 默认关闭），在 `stderr` 实时输出 `[codex]` / `[cmd exit=...]` 精简摘要并脱敏常见令牌，不污染 `stdout` JSON。
-- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
+- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；支持通过 `--title "<核心主题>"` 或任务书首行 `# <核心主题>` 指定主题标题，写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
 - **本地实时 Web 看板**：在仓库目录运行 `node scripts/monitor.mjs --open`（或 `--all-projects --open`），即可在浏览器实时查看多轮串联的双 Agent 对话流。
 - **终端交互回看**：非交互式 `codex exec` 会话默认不会列在 Codex 桌面客户端侧边栏，可随时用 `thread_id.txt` 原生接管：
 

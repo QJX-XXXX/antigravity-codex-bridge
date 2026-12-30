@@ -120,8 +120,8 @@ node ~/.gemini/config/skills/codex-worker/run.mjs --detach review /path/to/task.
 node ~/.gemini/config/skills/codex-worker/run.mjs dir
 
 # 按任务复杂度动态调整推理强度（默认始终动态沿用 ~/.codex/config.toml 当前模型，不写死模型名、不开启 fast 计费档）
-node ~/.gemini/config/skills/codex-worker/run.mjs --tier light review /path/to/simple-task.md
-node ~/.gemini/config/skills/codex-worker/run.mjs --tier deep review /path/to/arch-review.md
+node ~/.gemini/config/skills/codex-worker/run.mjs --tier light --title "核对导出接口" review /path/to/simple-task.md
+node ~/.gemini/config/skills/codex-worker/run.mjs --tier deep --title "架构评审" review /path/to/arch-review.md
 
 # 也可显式指定模型、推理强度或 Profile（仅当次生效）
 node ~/.gemini/config/skills/codex-worker/run.mjs --reasoning high review /path/to/task.md
@@ -138,7 +138,7 @@ node ~/.gemini/config/skills/codex-worker/run.mjs --account acct2 --handoff-from
 为了避免派单过程变成黑盒，仓库内置三层零依赖可视化能力（原始日志仍是唯一事实来源，展示层异常绝不影响执行完整性与锁状态）：
 
 1. **实时终端进度流**：`run.mjs` 前台模式默认开启 `--progress=auto`，向 `stderr` 实时打印脱敏后的 Codex 消息与命令退出码（`--detach` 默认关闭，`--progress=off` 可手动关闭），`stdout` 始终保持 100% 纯净 JSON。
-2. **自动生成单轮对话实录**：每轮结束在运行目录原子生成 `transcript.md`（含任务书、Codex 执行轨迹、结构化交付表与交互回看命令），可直接在编辑器中点击打开。
+2. **自动生成单轮对话实录**：每轮结束在运行目录原子生成 `transcript.md`（支持 `--title "<核心主题>"` 或任务书首行 `# <核心主题>` 命名，含任务书、Codex 执行轨迹、结构化交付表与交互回看命令），可直接在编辑器中点击打开。
 3. **本地实时 Web 对话看板（推荐分屏常驻）**：
 
 ```bash
