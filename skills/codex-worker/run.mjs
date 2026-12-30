@@ -818,7 +818,7 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
         const [exe, ...prefix] = cfg.cli;
         const modelArgs = [
             ...(cfg.model ? ['-m', cfg.model] : []),
-            ...(cfg.reasoning ? ['-c', `model_reasoning_effort="${cfg.reasoning}"`] : []),
+            ...(cfg.reasoning ? ['--effort', cfg.reasoning] : []),
             ...(cfg.profile ? ['-p', cfg.profile] : [])
         ];
         const args = [

@@ -1041,7 +1041,8 @@ process.stdin.on('end', () => {
         const cap = JSON.parse(fs.readFileSync(path.join(tmp, 'acct-b-env.json'), 'utf8'));
         assert.equal(cap.codex_home, acct2Home);
         assert.ok(cap.args.includes('-m') && cap.args.includes('o3'));
-        assert.ok(cap.args.includes('model_reasoning_effort="high"'));
+        const effortIdx = cap.args.indexOf('--effort');
+        assert.ok(effortIdx !== -1 && cap.args[effortIdx + 1] === 'high');
         assert.ok(cap.args.includes('-p') && cap.args.includes('deep'));
         assert.ok(!cap.args.includes('resume'), 'Handoff must start a fresh thread without resume');
     } finally {
@@ -1098,7 +1099,8 @@ process.stdin.on('end', () => {
         const cap = JSON.parse(fs.readFileSync(capFile, 'utf8'));
         assert.equal(cap.codex_home, acctBackup);
         assert.ok(cap.args.includes('-m') && cap.args.includes('light-model'));
-        assert.ok(cap.args.includes('model_reasoning_effort="low"'));
+        const effortIdx = cap.args.indexOf('--effort');
+        assert.ok(effortIdx !== -1 && cap.args[effortIdx + 1] === 'low');
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
