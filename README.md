@@ -95,6 +95,19 @@ node scripts/install.mjs --uninstall --project /path/to/your-repo
 4. 主控先验执行完整性（`integrity_ok`），再验三态语义一致性；若返回 `blocked`，决策后带上一轮 `id` 续接同一线程；
 5. 返回 `ready_for_review` 后，主控独立核对真实 `git diff`、未跟踪文件与测试证据，再完成 Unity MCP 刷新编译 / Web 浏览器实机检查 / 微信开发者工具验收。
 
+#### 在目标项目中启用默认委派（可选项目规则模板）
+
+将以下 Markdown 规则复制到目标项目的 `GEMINI.md` 或 `.agents/rules/codex-worker.md`：
+
+```markdown
+## 默认编码委派规则
+
+- Antigravity 负责需求分析、架构规划、任务书编写、Code Review、编译/界面验收与 Git 提交/推送。
+- 所有非微小的编码、重构、修复与测试，一律通过 `codex-worker` 的 `write` 模式委派给 Codex CLI 执行；用户明确禁止委派时，以用户指令为准。
+- Codex 严禁执行 `git commit`、`git push`、`git checkout`、`git switch`、`git reset`、`git stash` 等 Git 写操作。
+- Unity 项目始终禁止 Git worktree（含嵌套 Unity 工程）；非 Unity 轻量项目仅在显式授权 `--allow-worktree` 时才可使用预建外部 worktree，Codex 不得自行创建或切换 worktree。
+```
+
 ### 直接通过命令行调用
 
 在目标 Git 仓库根目录执行：
