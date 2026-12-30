@@ -89,6 +89,48 @@ function extractTaskTitle(taskText) {
     return null;
 }
 
+function resolveCodexHomeDir(cfgCodexHome) {
+    return cfgCodexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+}
+
+function readCodexConfigDefaults(codexHomeDir) {
+    const empty = { model: null, reasoning: null };
+    try {
+        const configPath = path.join(codexHomeDir, 'config.toml');
+        const stat = fs.statSync(configPath);
+        if (!stat.isFile() || stat.size > 256 * 1024) return empty;
+        let model = null;
+        let reasoning = null;
+        for (const line of fs.readFileSync(configPath, 'utf8').split(/\r?\n/)) {
+            if (/^\s*\[/.test(line)) break;
+            model = line.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/)?.[1] || model;
+            reasoning = line.match(/^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/)?.[1] || reasoning;
+        }
+        return { model, reasoning };
+    } catch {
+        return empty;
+    }
+}
+
+async function readCodexThreadEffective(codexHomeDir, threadId) {
+    const empty = { model: null, reasoning: null };
+    if (!threadId || !uuid.test(threadId)) return empty;
+    try {
+        const dbPath = path.join(codexHomeDir, 'state_5.sqlite');
+        if (!fs.existsSync(dbPath)) return empty;
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            const row = db.prepare('SELECT model, reasoning_effort FROM threads WHERE id = ?').get(threadId);
+            return { model: row?.model || null, reasoning: row?.reasoning_effort || null };
+        } finally {
+            db.close();
+        }
+    } catch {
+        return empty;
+    }
+}
+
 function buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result }) {
     const parts = [];
     parts.push(`# ${out.title ? safeOneLine(out.title, 100) : 'Codex Worker 运行实录'}\n`);
@@ -100,6 +142,8 @@ function buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result }) {
         ...(out.handoff_from_run_id ? [`- **换号交接来源**：\`${out.handoff_from_run_id}\``] : []),
         `- **项目路径**：\`${out.root}\``,
         `- **分支 / 模式 / 启动器**：\`${out.branch}\` / \`${out.mode}\` / \`${out.launcher_kind}\``,
+        `- **模型 / 推理强度**：\`${out.effective_model || out.model || 'default'}\` / \`${out.effective_reasoning || out.reasoning || 'default'}\`${out.tier ? `（tier=\`${out.tier}\`）` : ''}`,
+        ...(out.usage && Object.keys(out.usage).length ? [`- **Token 用量**：${Object.entries(out.usage).map(([key, count]) => `\`${key}=${count}\``).join(' / ')}`] : []),
         ...(out.model || out.reasoning || out.profile
             ? [`- **模型配置**：\`model=${out.model || 'default'}\` / \`reasoning=${out.reasoning || 'default'}\` / \`profile=${out.profile || 'default'}\``]
             : []),
@@ -703,6 +747,8 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
     assert(Array.isArray(cfg.cli) && cfg.cli.length >= 1, 'Invalid cli configuration in run.json');
 
     const launcherKind = cfg.launcher_kind || 'unknown';
+    const codexHomeDir = resolveCodexHomeDir(cfg.codex_home);
+    const cfgDefaults = readCodexConfigDefaults(codexHomeDir);
     const out = {
         id,
         dir: file('.'),
@@ -720,6 +766,9 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
         account: cfg.account || null,
         model: cfg.model || null,
         reasoning: cfg.reasoning || null,
+        effective_model: cfg.model || cfgDefaults.model || null,
+        effective_reasoning: cfg.reasoning || cfgDefaults.reasoning || null,
+        usage: null,
         profile: cfg.profile || null,
         codex_home_custom: Boolean(cfg.codex_home),
         runner_pid: process.pid,
@@ -872,6 +921,12 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
             }
             if (ev && ev.type === 'turn.completed') {
                 out.turn_completed_seen = true;
+                if (ev.usage && typeof ev.usage === 'object') {
+                    out.usage = {};
+                    for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens']) {
+                        if (Number.isFinite(ev.usage[key])) out.usage[key] = ev.usage[key];
+                    }
+                }
             }
         };
 
@@ -992,6 +1047,12 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
             try { fs.closeSync(errorsFd); } catch (e) { out.log_error = out.log_error || e.message; }
         }
     }
+
+    try {
+        const effective = await readCodexThreadEffective(codexHomeDir, out.thread_id);
+        if (effective.model) out.effective_model = effective.model;
+        if (effective.reasoning) out.effective_reasoning = effective.reasoning;
+    } catch { }
 
     out.logs_may_be_truncated = out.drain_timed_out || Boolean(out.log_error) || Boolean(out.stream_error);
 

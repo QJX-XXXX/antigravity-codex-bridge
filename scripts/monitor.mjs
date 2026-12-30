@@ -6,8 +6,29 @@ import os from 'node:os';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 
+let DatabaseSync = null;
+try { ({ DatabaseSync } = await import('node:sqlite')); } catch { }
+
 const win = process.platform === 'win32';
 const UUID_RE = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function lookupThreadModels(threadIds) {
+    if (!DatabaseSync || process.env.CODEX_MONITOR_DISABLE_CODEX_DB === '1') return new Map();
+    const ids = [...new Set(threadIds.filter(id => typeof id === 'string' && UUID_RE.test(id)))];
+    if (!ids.length) return new Map();
+    try {
+        const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+        const db = new DatabaseSync(path.join(codexHome, 'state_5.sqlite'), { readOnly: true });
+        try {
+            const rows = db.prepare(`SELECT id, model, reasoning_effort FROM threads WHERE id IN (${ids.map(() => '?').join(', ')})`).all(...ids);
+            return new Map(rows.map(row => [row.id, { model: row.model, reasoning: row.reasoning_effort }]));
+        } finally {
+            db.close();
+        }
+    } catch {
+        return new Map();
+    }
+}
 const PROJECT_KEY_RE = /^[a-f0-9]{20}$/i;
 const MAX_TEXT_BYTES = 512 * 1024;
 const MAX_EVENTS_BYTES = 2 * 1024 * 1024;
@@ -162,8 +183,11 @@ function parseEvents(baseReal, eventsPath) {
         try { ev = JSON.parse(trimmed); } catch { continue; }
         if (!ev || typeof ev !== 'object') continue;
 
-        if (ev.type === 'turn.completed' && ev.usage) {
-            usage = ev.usage;
+        if (ev.type === 'turn.completed' && ev.usage && typeof ev.usage === 'object') {
+            usage = {};
+            for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens']) {
+                if (Number.isFinite(ev.usage[key])) usage[key] = ev.usage[key];
+            }
         } else if (ev.type === 'item.completed' && ev.item) {
             const it = ev.item;
             if (items.length >= MAX_EVENTS_PER_RUN) {
@@ -377,6 +401,10 @@ function scanProjects(runsRoot, allowedKey) {
                 launcher_kind: exitData?.launcher_kind || runCfg?.launcher_kind || null,
                 model: exitData?.model || runCfg?.model || null,
                 reasoning: exitData?.reasoning || runCfg?.reasoning || null,
+                tier: exitData?.tier || runCfg?.tier || null,
+                effective_model: exitData?.effective_model || exitData?.model || runCfg?.model || null,
+                effective_reasoning: exitData?.effective_reasoning || exitData?.reasoning || runCfg?.reasoning || null,
+                usage: exitData?.usage || parseEvents(baseReal, path.join(runDir, 'events.jsonl')).usage || null,
                 profile: exitData?.profile || runCfg?.profile || null,
                 thread_id: threadId,
                 previous_run_id: exitData?.previous_run_id || runCfg?.previous_run_id || null,
@@ -392,6 +420,15 @@ function scanProjects(runsRoot, allowedKey) {
                     ? stripControlChars(resultData.summary).replace(/\s+/g, ' ').trim().slice(0, 160)
                     : ''
             });
+        }
+
+        const threadModels = lookupThreadModels(runsSummary
+            .filter(run => !run.effective_model || !run.effective_reasoning)
+            .map(run => run.thread_id));
+        for (const run of runsSummary) {
+            const sqliteRow = threadModels.get(run.thread_id);
+            run.effective_model ||= sqliteRow?.model || null;
+            run.effective_reasoning ||= sqliteRow?.reasoning || null;
         }
 
         projects.push({
@@ -445,6 +482,10 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
         (tidRes && UUID_RE.test(tidRes.text.trim()) ? tidRes.text.trim() : null) ||
         runCfg?.resume || null;
 
+    const effectiveModel = exitData?.effective_model || exitData?.model || runCfg?.model;
+    const effectiveReasoning = exitData?.effective_reasoning || exitData?.reasoning || runCfg?.reasoning;
+    const sqliteRow = (!effectiveModel || !effectiveReasoning) ? lookupThreadModels([threadId]).get(threadId) : null;
+
     // Filter out the final raw JSON agent_message when structured result.json is shown
     let displayEvents = events.items;
     if (resultData && displayEvents.length > 0) {
@@ -474,6 +515,9 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
         launcher_kind: exitData?.launcher_kind || runCfg?.launcher_kind || null,
         model: exitData?.model || runCfg?.model || null,
         reasoning: exitData?.reasoning || runCfg?.reasoning || null,
+        tier: exitData?.tier || runCfg?.tier || null,
+        effective_model: effectiveModel || sqliteRow?.model || null,
+        effective_reasoning: effectiveReasoning || sqliteRow?.reasoning || null,
         profile: exitData?.profile || runCfg?.profile || null,
         thread_id: threadId,
         previous_run_id: exitData?.previous_run_id || runCfg?.previous_run_id || null,
@@ -485,7 +529,7 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
         task_truncated: taskRes?.truncated || false,
         events: displayEvents,
         events_truncated: events.truncated,
-        usage: events.usage,
+        usage: exitData?.usage || events.usage || null,
         result: resultData,
         exit: exitData ? {
             exit_code: exitData.exit_code,
@@ -564,6 +608,8 @@ const HTML_PAGE = String.raw`<!doctype html>
   .pill.blocked { color: #f0883e; border-color: rgba(240,136,62,.5); background: rgba(240,136,62,.14); }
   .pill.failed { color: var(--red); border-color: rgba(248,81,73,.5); background: var(--red-bg); }
   .pill.mode { color: var(--blue); border-color: rgba(88,166,255,.35); background: var(--blue-bg); font-family: var(--mono); }
+  .pill.model { color: #d2a8ff; border-color: rgba(210,168,255,.4); background: rgba(163,113,247,.14); font-family: var(--mono); }
+  .pill.effort { color: #79c0ff; border-color: rgba(121,192,255,.4); background: rgba(56,139,253,.12); font-family: var(--mono); }
   .layout { display: flex; flex: 1; min-height: 0; }
   aside {
     width: 330px; background: var(--panel); border-right: 1px solid var(--border);
@@ -833,6 +879,23 @@ const HTML_PAGE = String.raw`<!doctype html>
       pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
 
+  function fmtTokens(usage) {
+    const format = count => Math.abs(count) >= 1000 ? (count / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(count);
+    const parts = [];
+    const cached = Number.isFinite(usage.cached_input_tokens) ? 'cached ' + format(usage.cached_input_tokens) : '';
+    if (Number.isFinite(usage.input_tokens)) parts.push('in ' + format(usage.input_tokens) + (cached ? ' (' + cached + ')' : ''));
+    else if (cached) parts.push(cached);
+    if (Number.isFinite(usage.output_tokens)) parts.push('out ' + format(usage.output_tokens));
+    if (Number.isFinite(usage.reasoning_output_tokens)) parts.push('reasoning ' + format(usage.reasoning_output_tokens));
+    return parts.join(' · ');
+  }
+
+  function appendModelBadges(chips, run, showTier = true) {
+    if (run.effective_model) chips.appendChild(el('span', 'pill model', run.effective_model));
+    if (run.effective_reasoning) chips.appendChild(el('span', 'pill effort', '推理: ' + run.effective_reasoning));
+    if (showTier && run.tier) chips.appendChild(el('span', 'chip', 'tier: ' + run.tier));
+  }
+
   function renderThreadList() {
     const cur = projects.find(p => p.key === selectedProjectKey);
     threadList.textContent = '';
@@ -854,6 +917,9 @@ const HTML_PAGE = String.raw`<!doctype html>
       top.appendChild(el('span', 'meta', t.runs.length + ' 轮 · ' + t.latest.mode));
       btn.appendChild(top);
       btn.appendChild(el('div', 'thread-title', t.title || t.latest.id));
+      const chips = el('div', 'chips');
+      appendModelBadges(chips, t.latest, false);
+      if (chips.childElementCount) btn.appendChild(chips);
       const ts = fmtLocalTime(t.updated_at);
       btn.appendChild(el('div', 'meta', (t.thread_id ? t.thread_id.slice(0, 13) + '…' : '未建线程') + ' · ' + ts));
       btn.addEventListener('click', () => {
@@ -877,8 +943,11 @@ const HTML_PAGE = String.raw`<!doctype html>
     const details = [];
     for (const r of thread.runs) {
       const cacheKey = r.project_key + '/' + r.id;
-      const shouldFetch = r.state === 'running' || r.state === 'starting' || !detailCache.has(cacheKey) ||
-        (detailCache.get(cacheKey)?.state !== r.state);
+      const cached = detailCache.get(cacheKey);
+      const shouldFetch = r.state === 'running' || r.state === 'starting' || !cached ||
+        cached.state !== r.state || cached.effective_model !== r.effective_model ||
+        cached.effective_reasoning !== r.effective_reasoning || cached.tier !== r.tier ||
+        JSON.stringify(cached.usage) !== JSON.stringify(r.usage);
       if (shouldFetch) {
         try {
           const d = await apiFetch('/api/run/' + encodeURIComponent(r.project_key) + '/' + encodeURIComponent(r.id));
@@ -890,7 +959,9 @@ const HTML_PAGE = String.raw`<!doctype html>
       details.push(detailCache.get(cacheKey));
     }
 
-    const sig = JSON.stringify(details.map(d => [d.id, d.state, d.events?.length || 0, d.exit?.exit_code, d.result?.status]));
+    const sig = JSON.stringify(details.map(d => [d.id, d.state, d.events?.length || 0, d.exit?.exit_code, d.result?.status,
+      d.effective_model, d.effective_reasoning, d.tier, d.usage?.input_tokens, d.usage?.cached_input_tokens,
+      d.usage?.output_tokens, d.usage?.reasoning_output_tokens]));
     if (sig === lastRenderedSig) return;
     const atBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 60;
     lastRenderedSig = sig;
@@ -899,6 +970,9 @@ const HTML_PAGE = String.raw`<!doctype html>
     chatHead.style.display = 'flex';
     chatTitle.textContent = (thread.title || latest.title || '') + (latest.branch ? '  [' + latest.branch + ']' : '');
     chatMeta.textContent = (latest.root_display || '') + ' · thread_id: ' + (thread.thread_id || '(未建立)') + ' · 共 ' + details.length + ' 轮';
+    const headerBadges = el('span', 'chips');
+    appendModelBadges(headerBadges, latest);
+    if (headerBadges.childElementCount) chatMeta.appendChild(headerBadges);
 
     copyResumeBtn.disabled = !thread.thread_id;
     copyResumeBtn.onclick = () => {
@@ -913,8 +987,6 @@ const HTML_PAGE = String.raw`<!doctype html>
     details.forEach((d, idx) => {
       const card = el('div', 'round-card');
       const divText = 'Round ' + (idx + 1) + ' · ' + d.mode + ' · ' + (d.launcher_kind || '?') +
-        (d.model ? ' · ' + d.model : '') +
-        (d.reasoning ? ' (' + d.reasoning + ')' : '') +
         ' · ' + d.id.slice(0, 8) + (d.started_at ? ' · ' + fmtLocalTime(d.started_at) : '');
       card.appendChild(el('div', 'round-divider', divText));
 
@@ -928,7 +1000,10 @@ const HTML_PAGE = String.raw`<!doctype html>
       const agy = el('div', 'bubble agy');
       const agyHead = el('div', 'bubble-label');
       agyHead.appendChild(el('span', '', 'Antigravity → Codex（派单任务书）'));
-      agyHead.appendChild(el('span', 'pill mode', d.mode));
+      const taskBadges = el('div', 'chips');
+      taskBadges.appendChild(el('span', 'pill mode', d.mode));
+      appendModelBadges(taskBadges, d);
+      agyHead.appendChild(taskBadges);
       agy.appendChild(agyHead);
       agy.appendChild(el('pre', 'plain', d.task_text || '(无任务正文)'));
       if (d.task_truncated) agy.appendChild(el('div', 'meta', '（任务书超过 512 KiB，已截断显示）'));
@@ -982,6 +1057,8 @@ const HTML_PAGE = String.raw`<!doctype html>
           badges.appendChild(el('span', 'pill ' + (d.exit.integrity_ok ? 'ready' : 'failed'),
             'integrity_ok=' + d.exit.integrity_ok));
         }
+        const tokens = d.usage ? fmtTokens(d.usage) : '';
+        if (tokens) badges.appendChild(el('span', 'chip', tokens));
         head.appendChild(badges);
         del.appendChild(head);
 

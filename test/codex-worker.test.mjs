@@ -827,6 +827,117 @@ test('monitor.mjs: served inline <script> has valid JavaScript syntax (prevents 
     }
 });
 
+test('run.mjs & monitor.mjs: effective model, reasoning, tier, usage, and legacy backfill', async () => {
+    const { createMonitorServer } = await import('../scripts/monitor.mjs');
+    const sqlite = await import('node:sqlite').catch(() => null);
+    const tmp = makeTempDir('cw-effective-');
+    const oldHome = process.env.CODEX_HOME;
+    const oldDisable = process.env.CODEX_MONITOR_DISABLE_CODEX_DB;
+    let server;
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const codexHome = path.join(tmp, 'codex-home');
+        fs.mkdirSync(codexHome);
+        fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+            'model = "demo-model-a"',
+            "model_reasoning_effort = 'medium'",
+            '[agents]',
+            'model = "demo-model-ignored"',
+            'model_reasoning_effort = "low"',
+        ].join('\n'));
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Show effective runtime metadata');
+        const threadId = 'aaaa0000-1111-4222-8333-444444444444';
+        const expectedUsage = { input_tokens: 12300, cached_input_tokens: 8100, output_tokens: 420, reasoning_output_tokens: 20 };
+        const mock = writeMockScript(tmp, 'mock-effective.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+process.stdin.resume();
+process.stdin.on('end', () => {
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: ${JSON.stringify(threadId)} }));
+    console.log('{"type":"turn.completed","usage":{"input_tokens":1e999,"output_tokens":"bad"}}');
+    console.log(JSON.stringify({ type: 'turn.completed', usage: ${JSON.stringify({ ...expectedUsage, extra: 'ignored' })} }));
+    fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({
+        status: 'ready_for_review', summary: 'ok', changed_files: [], tests: [], blocked_questions: [], remaining: []
+    }));
+});
+`);
+        const env = stateEnv(path.join(tmp, 'state'), {
+            CODEX_HOME: codexHome,
+            CODEX_WORKER_CONFIG: path.join(tmp, 'no-worker-config.json'),
+            CODEX_WORKER_BIN: mock,
+        });
+        const verifyMetadata = (run, model, reasoning, tier) => {
+            assert.equal(run.effective_model, model);
+            assert.equal(run.effective_reasoning, reasoning);
+            assert.equal(run.tier, tier);
+            assert.deepEqual(run.usage, expectedUsage);
+        };
+        const runAndVerify = (args, model, reasoning, tier) => {
+            const response = runNode(runScript, [...args, 'review', taskPath], { cwd: repoDir, env });
+            assert.equal(response.status, 0, response.stderr);
+            const run = JSON.parse(response.stdout);
+            const exitPath = path.join(run.dir, 'exit.json');
+            const exit = JSON.parse(fs.readFileSync(exitPath, 'utf8'));
+            verifyMetadata(run, model, reasoning, tier);
+            verifyMetadata(exit, model, reasoning, tier);
+            const transcript = fs.readFileSync(path.join(run.dir, 'transcript.md'), 'utf8');
+            assert.ok(transcript.includes('`' + model + '` / `' + reasoning + '`'));
+            if (tier) assert.ok(transcript.includes('tier=`' + tier + '`'));
+            for (const [key, count] of Object.entries(expectedUsage)) assert.ok(transcript.includes('`' + key + '=' + count + '`'));
+            return { run, exit, exitPath };
+        };
+        const defaults = runAndVerify([], 'demo-model-a', 'medium', null);
+        const explicitArgs = ['--tier', 'light', '--model', 'demo-model-b', '--reasoning', 'high'];
+        const explicit = runAndVerify(explicitArgs, 'demo-model-b', 'high', 'light');
+
+        process.env.CODEX_HOME = codexHome;
+        delete process.env.CODEX_MONITOR_DISABLE_CODEX_DB;
+        if (sqlite) {
+            const db = new sqlite.DatabaseSync(path.join(codexHome, 'state_5.sqlite'));
+            try {
+                db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, model TEXT, reasoning_effort TEXT)');
+                db.prepare('INSERT INTO threads VALUES (?, ?, ?)').run(threadId, 'demo-model-db', 'xhigh');
+            } finally {
+                db.close();
+            }
+            runAndVerify(explicitArgs, 'demo-model-db', 'xhigh', 'light');
+        }
+
+        const projectKey = path.basename(path.dirname(defaults.run.dir));
+        const runsRoot = path.dirname(path.dirname(defaults.run.dir));
+        const monitor = createMonitorServer({ runsRoot, allowedKey: projectKey, port: 0 });
+        server = monitor.server;
+        const { port } = await monitor.listen();
+        const get = async route => {
+            const response = await fetch(`http://127.0.0.1:${port}${route}`, { headers: { 'X-Monitor-Token': monitor.token } });
+            assert.equal(response.status, 200);
+            return response.json();
+        };
+        const verifyApis = async (run, model, reasoning, tier) => {
+            const { projects } = await get('/api/projects');
+            verifyMetadata(projects[0].runs.find(entry => entry.id === run.id), model, reasoning, tier);
+            verifyMetadata(await get(`/api/run/${projectKey}/${run.id}`), model, reasoning, tier);
+        };
+        await verifyApis(explicit.run, 'demo-model-b', 'high', 'light');
+
+        delete defaults.exit.effective_model;
+        delete defaults.exit.effective_reasoning;
+        delete defaults.exit.usage;
+        fs.writeFileSync(defaults.exitPath, JSON.stringify(defaults.exit));
+        await verifyApis(defaults.run, sqlite ? 'demo-model-db' : null, sqlite ? 'xhigh' : null, null);
+        process.env.CODEX_MONITOR_DISABLE_CODEX_DB = '1';
+        await verifyApis(defaults.run, null, null, null);
+    } finally {
+        if (server) await new Promise(resolve => server.close(resolve));
+        if (oldHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = oldHome;
+        if (oldDisable === undefined) delete process.env.CODEX_MONITOR_DISABLE_CODEX_DB;
+        else process.env.CODEX_MONITOR_DISABLE_CODEX_DB = oldDisable;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
 test('run.mjs: model/reasoning/profile/codex-home pass-through and quota handoff workflow', () => {
     const tmp = makeTempDir('cw-handoff-');
     try {
