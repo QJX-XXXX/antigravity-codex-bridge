@@ -1,11 +1,11 @@
 ---
 name: codex-worker
-description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例如“交给 Codex 实现/修复/重构/评审”）或项目规则明确开启双 Agent 协作时按需激活。用于调用本地 Codex CLI（codex exec / resume）承担主力编码与只读架构评审，支持符合前置要求的 Unity、Web 前端、微信小游戏与通用 Git 主仓库。普通小修补、浏览器操作、纯咨询、用户禁止使用 Codex，或当前执行者本身是 Codex 时均不触发。"
+description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例如“交给 Codex 实现/修复/重构/评审”）或项目规则明确开启双 Agent 协作时按需激活。用于调用本地 Codex CLI（codex exec / resume）承担主力编码与只读架构评审，支持符合前置要求的各类 Git 仓库（游戏引擎/重型编辑器、Web 前端、后端、小程序及通用代码库）。普通小修补、浏览器操作、纯咨询、用户禁止使用 Codex，或当前执行者本身是 Codex 时均不触发。"
 ---
 
 # Codex Worker 双 Agent 单目录协作
 
-本 Skill 定义 **Antigravity（主控）+ Codex CLI（主力执行）** 的单目录协作规范。执行者若是 Codex 自身，禁止用本 Skill 递归派发，直接遵照当前任务。明确禁止使用 Codex 的用户指示始终优先；本轮任务结束即解除本次委派。
+本 Skill 定义 **Antigravity（主控）+ Codex CLI（主力执行）** 的单写者协作规范。执行者若是 Codex 自身，禁止用本 Skill 递归派发，直接遵照当前任务。明确禁止使用 Codex 的用户指示始终优先；本轮任务结束即解除本次委派。
 
 ## 1. 角色分工
 
@@ -16,11 +16,10 @@ description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例�
 
 1. **工作区与单写者边界（含 Worktree 策略）**：
    - 默认在目标项目 Git 主工作区的具名本地分支上工作（需已有至少一次 `HEAD` 提交，且未设置 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR`）。
-   - **区分两种 Worktree 场景**：
-     - **外部预建 worktree（非 Unity 项目可选）**：对于 Web、Node.js、后端、小工具等轻量项目，用户或主控预先创建好独立 Git linked worktree 后，可显式传 `--allow-worktree` 在该 worktree 根目录运行 `run.mjs`（每个物理工作区独立持锁，支持跨 worktree 并行，但共享端口/数据库/外部资源仍由主控协调）。
-     - **Unity 项目始终禁止 worktree**：无论根目录或子目录嵌套 Unity 工程，`run.mjs` 均硬拦截 worktree（不可被 `--allow-worktree` 绕过），以保护 `Library/` 缓存与唯一 Editor / MCP 连接。
-     - **Codex 内部自建 worktree 始终禁止**：绝不允许 Codex 自身执行 `git worktree add` 或 `codex exec --worktree`，也不允许切分支、篡改 Git 暂存区、丢弃原有改动或自动 `git commit` / `git push`。
-2. **工具与沙箱前置检查**：`review`（`--sandbox read-only`）仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与当前任务边界冲突的写入型工具（尤其是 Unity MCP 必须只留给 Antigravity）。
+   - **外部预建 worktree**：适合并行隔离的轻量项目，经用户明确授权后，可在预建的独立 Git linked worktree 根目录传入 `--allow-worktree`。每个物理工作区独立持锁，共享端口、数据库与外部资源仍由主控协调。
+   - **保持单目录的项目**：依赖重型编辑器、大缓存、单实例工具链或独占 MCP 连接的项目，保持单目录并禁用 worktree；由主控根据项目特征在任务书中明确资源和工具禁令。
+   - **Codex 始终不得自行创建或切换 worktree**：不得执行 `git worktree add` 或 `codex exec --worktree`，也不允许切分支、篡改 Git 暂存区、丢弃原有改动或自动 `git commit` / `git push`。
+2. **工具与沙箱前置检查**：`review`（`--sandbox read-only`）仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与当前任务边界冲突的写入型 MCP 工具；涉及独占编辑器或高风险写入的 MCP 仅留给 Antigravity。
 3. **记录基线**：结束主控自身对仓库的所有写入并确认无其他写入者。记录当前分支、`HEAD`、已暂存/未暂存改动和未跟踪文件；若本轮允许修改的文件已有未提交改动，先明确边界或在项目外备份只读基线（Git 摘要无法单独证明已有脏文件或被忽略文件未被改写）。
 4. **编写项目外任务书**：在系统临时目录（或项目外目录）创建 UTF-8 任务文件（`.md`），明确写出：
    - **首行简短语义标题**（`# <核心主题>`，6～24 字），或在调用 `run.mjs` 时显式传 `--title "<核心主题>"`，确保 `transcript.md` 与 `monitor.mjs` 看板直接显示清晰主题而非模板开头；
@@ -32,10 +31,10 @@ description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例�
 
 ## 3. 项目类型专项约束
 
-### Unity 项目
-- **单目录单 Editor**：交接前等待 Unity Editor 导入、编译及 Play Mode 切换彻底完成，确认没有其他写入者。
-- **写入边界**：仅把纯代码/脚本任务（优先现有 `.cs` 文件，新增脚本或 `.asmdef` 需显式授权）交给 Codex。任务书中必须明确禁止 Codex 操作 Unity Editor、调用 Unity MCP、启动 Editor 进程，以及修改 `.unity`、`.prefab`、`.asset`、`.meta`、`ProjectSettings/`、`Packages/` 或生成目录。
-- **验收**：收回写权后由 Antigravity 通过 Unity MCP 刷新资源、等待编译结束、为新增脚本生成 `.meta`、检查 Console 新增报错，并按需执行测试。
+### 重型编辑器 / 引擎 / 单实例工具链项目
+- **交接前**：等待编辑器完成导入、编译与运行状态切换，确认编辑器空闲且没有其他写入者。保持单目录，禁用 worktree。
+- **写入边界**：仅授权 Codex 修改白名单内的源码或脚本文件。任务书中明确禁止 Codex 启动或操作外部编辑器、调用有写权限的编辑器 MCP，以及修改二进制场景、工程元数据或生成缓存目录。
+- **验收**：收回写权后，由 Antigravity 刷新并重新导入资源，等待编译完成，检查新增编译错误并执行项目测试。
 
 ### Web 前端 / Node.js / 全栈项目
 - Antigravity 负责视觉方向、布局层次、交互规范与浏览器实机验收；Codex 负责组件逻辑、状态管理、API/服务端实现与自动化测试。
@@ -66,10 +65,10 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
     - `--tier standard`（中推理 `medium`，默认）：常规功能开发、多文件重构、标准测试与审阅；
     - `--tier deep`（高推理 `high`）：复杂架构设计、跨模块疑难 Bug、安全/并发深度评审。
   - 仅在用户当次明确指定模型或 Profile 时才临时传 `--model` / `--profile`，严禁修改用户全局 `config.toml`。
-  - **子代理沿用 Codex 原生配置**：不额外叠加第二套多 Agent 编排器；只读评审允许 Codex 原生子代理并行探索，写模式须保持单目录、禁用 worktree 并严格遵守可写路径白名单。
-- **外部 Worktree 模式（仅非 Unity 项目）**：在预先建好的独立 Git linked worktree 根目录运行时，显式追加 `--allow-worktree`（`handoff` 同样支持 `--allow-worktree handoff`）；切勿透传为 `codex exec --worktree`，且 Unity 项目始终禁止。
+  - **子代理沿用 Codex 原生配置**：不额外叠加第二套多 Agent 编排器；只读评审允许 Codex 原生子代理并行探索，写模式须保持当前获准使用的工作区、遵守单写者规则与可写路径白名单，不得自行创建或切换 worktree。
+- **外部 Worktree 模式**：仅限适合并行隔离且获明确授权的项目。从预建的独立 Git linked worktree 根目录运行时，显式传入 `--allow-worktree`（`handoff` 同样支持 `--allow-worktree handoff`）；切勿透传为 `codex exec --worktree`。
 - **权限模式**：默认只用 `review`（`read-only`）或 `write`（`workspace-write`）。仅在用户明确授权自动审批时才可使用 `write-auto`（`--approve-for-me`），严禁默认扩大权限或改写用户全局配置。
-- **等待期禁令**：Codex 运行期间，主控可做只读分析，但严禁写入目标项目文件、切分支、操作 Unity MCP 或重复派发任务。若进程意外中断留下 `active.lock`，按同目录 `README.md` 排查后再由用户确认清理，严禁私自删锁。
+- **等待期禁令**：Codex 运行期间，主控可做只读分析，但严禁写入目标项目文件、切分支、调用会写入当前工作区或更改独占工具状态的 MCP，以及向同一工作区重复派发任务。若进程意外中断留下 `active.lock`，按同目录 `README.md` 排查后再由用户确认清理，严禁私自删锁。
 
 ## 5. 收回写权、异常处理与验收
 
@@ -93,4 +92,4 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
    - `ready_for_review`：`blocked_questions` 必须为空，`summary` 非空，`changed_files` 仅含仓库相对路径（无绝对路径或 `../` 越界）；只读模式 `changed_files` 必须为空。
 5. **第三阶段：独立事实与平台验收**
    - `ready_for_review` 仅表示待审而非通过。主控必须独立核对真实 `git status`、`git diff`、未跟踪文件与测试依据；若与 `changed_files` 不符或存在越界修改，不予接受。
-   - 按项目类型执行刷新编译/测试/界面验证（Unity MCP 刷新编译与 Console 检查、Web 构建与浏览器验证、微信开发者工具预览等）。返工前先停止 Editor 或其他写入者，另写反馈任务文件并续接原线程。最终清晰汇报已验证项、未验证项与剩余风险。
+   - 按项目特征完成目标平台的编译、测试、浏览器或编辑器验收。需返工时，先确保编辑器或其他写入者停止写入，再另写反馈任务文件并续接原线程。最终清晰汇报已验证项、未验证项与剩余风险。

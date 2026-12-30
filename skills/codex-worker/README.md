@@ -2,12 +2,12 @@
 
 适用于 **Antigravity 主控 + OpenAI Codex CLI (`codex exec`)** 单目录协作，支持 Windows（PowerShell 5.1+）、macOS、Linux、Node.js 22+、Git 与已验证版本 `codex-cli 0.154.0`（其他版本请先跑回归测试与小任务自测）。零 npm 依赖。
 
-必须在**已有至少一次 `HEAD` 提交的具名本地分支**上，从**Git 工作区根目录**运行（默认仅允许主工作区，自动拦截游离 HEAD、子模块与 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR` 环境变量覆盖）。对于**非 Unity 轻量项目**，若已预先创建独立 Git linked worktree，可显式传 `--allow-worktree` 在该 worktree 根目录运行（`handoff` 同样支持 `--allow-worktree handoff`）；Unity 项目（含子目录嵌套工程）始终硬禁止 worktree。若项目位于仓库子目录，任务书里的路径一律从仓库根目录算起。
+必须在**已有至少一次 `HEAD` 提交的具名本地分支**上，从**Git 工作区根目录**运行（默认仅允许主工作区，自动拦截游离 HEAD、子模块与 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR` 环境变量覆盖）。适合并行隔离的轻量项目可在预建的独立 Git linked worktree 根目录显式传入 `--allow-worktree`（`handoff` 同样支持 `--allow-worktree handoff`）；每个物理工作区独立持锁。重型编辑器、大缓存或单实例工具链项目建议保持单目录、禁用 worktree。Codex 不得自行创建或切换 worktree。若项目位于仓库子目录，任务书里的路径一律从仓库根目录算起。
 
 ## 前置安全条件（必读）
 
 - `review`（`--sandbox read-only`）仅限制 Codex 本地 shell 的文件系统写权限，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。
-- 在 Unity 项目中使用时，请确保 Codex 侧未挂载具有写权限的 Unity MCP，把 Unity MCP 留给 Antigravity 主控使用。
+- 执行任务前务必确认 Codex 侧未挂载与任务边界冲突的写入型 MCP 工具；涉及独占编辑器或高风险写入的 MCP 仅留给 Antigravity。
 
 ## 安装与卸载
 
@@ -31,7 +31,7 @@ node scripts/install.mjs --uninstall --global
 
 本 Skill 遵循 Antigravity 的按需渐进加载机制，在用户明确委派或项目规则开启协作时加载（用户明确禁止使用 Codex 的指示始终优先），例如：
 - “交给 Codex 对 `src/` 入口架构做一次只读评审，列出依据，不改文件。”
-- “用 codex-worker 让 Codex 按方案实现 `Assets/Scripts/Inventory.cs` 的重构。”
+- “用 codex-worker 让 Codex 按方案实现 `src/inventory/inventory.ts` 的重构。”
 
 ## 命令行直接使用（PowerShell 5.1 示例）
 
@@ -126,7 +126,7 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
 | `write` | `--sandbox workspace-write -c approval_policy="never" -c approvals_reviewer="user"` | 标准编码、重构、修复与测试（默认写模式） |
 | `write-auto` | `--approve-for-me` | 仅限用户明确授权自动审批时使用（自动审批复核 + workspace-write），可能扩大实际访问范围 |
 
-- **二进制查找**：优先直连原生 `codex.exe` / `codex`（发现 npm 入口 `codex.js` 时会自动解析对应平台子包内的原生二进制，消除中间层 Node 启动器），解析不到时再回退 `npm-js` 模式，并在 `pid.json` 与 `exit.json` 中记录 `launcher_kind`（`native` / `npm-js`）。如需显式指定，设置环境变量 `CODEX_WORKER_BIN`（兼容旧名 `UNITY_CODEX_BIN`）为绝对路径。
+- **二进制查找**：优先直连原生 `codex.exe` / `codex`（发现 npm 入口 `codex.js` 时会自动解析对应平台子包内的原生二进制，消除中间层 Node 启动器），解析不到时再回退 `npm-js` 模式，并在 `pid.json` 与 `exit.json` 中记录 `launcher_kind`（`native` / `npm-js`）。如需显式指定，设置环境变量 `CODEX_WORKER_BIN`为绝对路径。
 
 ## 运行记录、退出码与故障排查
 
@@ -143,4 +143,4 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
 - **陈旧锁 `active.lock` 与一次性认领 `worker.claim`**：
   - `active.lock` 互斥同一用户、同一状态目录下的并发任务；`<run-id>/worker.claim` 防止同一运行 ID 被重复执行。
   - 若因断电、强杀或 `npm-js` 启动器被外部信号中止（`write_ownership_uncertain: true`）遗留 `active.lock`，先读 `active.lock` 中的 ID（注意异常中断时可能为空或缺少 `pid.json`），核查对应 `runner`、`codex` 及（`npm-js` 模式下）底层原生 `codex.exe` 均已停止（留意 PID 复用），确认 Git 工作区现状后再由用户手工删除 `active.lock`；脚本绝不按超时自动解锁。
-- **边界声明**：路径白名单、禁止 Git 写操作与 Unity 文件禁令属于协作与提示词约束；包装器仅能确认直接子进程退出，不能保证完整孙进程树已停止；`before.txt` / `after.txt` 仅作审查辅助，不能单独证明已存在未提交改动的文件或 `.gitignore` 忽略文件未被改写。
+- **边界声明**：路径白名单、禁止 Git 写操作以及按项目特征设定的资源禁令属于协作与提示词约束；包装器仅能确认直接子进程退出，不能保证完整孙进程树已停止；`before.txt` / `after.txt` 仅作审查辅助，不能单独证明已存在未提交改动的文件或 `.gitignore` 忽略文件未被改写。

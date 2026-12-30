@@ -1,13 +1,13 @@
 # antigravity-codex-bridge
 
-轻量、零依赖的 **Antigravity + OpenAI Codex CLI** 单目录双 Agent 协作桥接工具与 Skill。
+轻量、零依赖的 **Antigravity + OpenAI Codex CLI** 双 Agent 协作桥接工具与 Skill。
 
-让 **Antigravity** 担任主控（需求分析、架构规划、任务拆解、前端设计与视觉把控、代码审核、Unity MCP / 浏览器验收），按需调度本地 **Codex CLI (`codex exec` / `resume`)** 承担主力编码、重构、性能优化、Bug 修复、测试与深度只读评审。
+让 **Antigravity** 担任主控（需求分析、架构规划、任务拆解、前端设计与视觉把控、代码审核、目标平台验收），按需调度本地 **Codex CLI (`codex exec` / `resume`)** 承担主力编码、重构、性能优化、Bug 修复、测试与深度只读评审。
 
 ## 核心特点
 
 - **按需激活，低干扰**：封装为标准 Antigravity Skill（`codex-worker`），仅在用户明确委派或项目规则开启协作时加载（用户禁止指令始终优先），不污染普通对话与全局提示词。
-- **分级工作区安全，兼顾 Unity 单目录与轻量项目 Worktree**：默认强制在主仓库具名本地分支以单写者秩序工作；对 Unity 项目（含子目录嵌套 Unity 工程）硬禁止 Git Worktree，保护 `Library/` 缓存与唯一 Editor / MCP 连接；对 Web 前端、Node.js、后端等轻量项目，支持在预建的独立 linked worktree 中显式通过 `--allow-worktree` 隔离运行（每个物理工作区独立持锁），同时始终禁止 Codex 在执行中自行新建或切换 worktree。
+- **工作区与单写者**：默认强制在 Git 主工作区的具名本地分支按单写者秩序工作。依赖重型本地缓存、单实例编辑器或独占 MCP 连接的项目，建议保持单目录并禁用 worktree。适合并行隔离的轻量项目，可在预建的外部 Git linked worktree 根目录显式传入 `--allow-worktree`；每个物理工作区独立持锁。Codex 始终不得自行创建或切换 worktree。
 - **前台阻塞优先，兼容宿主异步唤醒**：`run.mjs` 默认前台阻塞运行，直接配合支持后台任务自动唤醒的宿主（如 Antigravity）；结束后向 stdout 输出完整 JSON 摘要（含 `integrity_ok` 与解析后的 `result`），同时保留 `--detach` 供人工终端后台调用。
 - **零依赖确定性包装器**：单文件 Node.js（ESM）封装 UTF-8 stdin 投喂（避免任务正文经过 shell 参数转义）、全局优先直连原生 `codex.exe` / `codex` 二进制、`active.lock` + `worker.claim` 双重防重入、Windows 孙进程管道有界排空与截断观测、`--output-schema` 校验及项目外日志落盘；不做脆弱的错误文案正则状态机，所有原始异常透传主控。
 - **双 Agent 对话可视化（无黑盒）**：前台执行时通过 `stderr` 实时输出精简进度流（不污染 `stdout` 纯净 JSON），每轮自动生成安全有界的 Markdown 对话实录 `transcript.md`，并提供零依赖只读本地实时看板 `scripts/monitor.mjs`（按项目与 `thread_id` 自动串联多轮对话，支持 SSE 实时直播与一键复制 `codex resume`）。
@@ -15,8 +15,8 @@
 
 ## 安全边界与前置前提（必读）
 
-- **沙箱不隔离外部 MCP**：`review` 模式的 `--sandbox read-only` 仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与任务边界冲突的写入型工具（在 Unity 项目中，请将 Unity MCP 仅留给 Antigravity）。
-- **协作约束与系统边界**：可写路径白名单、禁止 Git 写操作与 Unity 资源禁令属于协作与提示词约束；Git 前后快照（`before.txt` / `after.txt`）仅作审查辅助，不能单独证明已有脏文件或被忽略文件未被改写；零依赖包装器只能确认直接子进程退出，不能无条件保证完整孙进程树已停止。
+- **沙箱不隔离外部 MCP**：`review` 模式的 `--sandbox read-only` 仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与任务边界冲突的写入型 MCP 工具，涉及独占编辑器或高风险写入的 MCP 仅留给 Antigravity。
+- **协作约束与系统边界**：可写路径白名单、禁止 Git 写操作以及按项目特征设定的资源禁令属于协作与提示词约束；Git 前后快照（`before.txt` / `after.txt`）仅作审查辅助，不能单独证明已有脏文件或被忽略文件未被改写；零依赖包装器只能确认直接子进程退出，不能无条件保证完整孙进程树已停止。
 
 ## 仓库结构
 
@@ -40,7 +40,7 @@ antigravity-codex-bridge/
 ## 前置要求
 
 - **Node.js**：v22+（零第三方 npm 依赖）
-- **Git**：目标仓库为标准主仓库（非 Worktree）、位于具名本地分支且已有至少一次 `HEAD` 提交
+- **Git**：从工作区根目录运行，且当前位于已有至少一次 `HEAD` 提交的具名本地分支。默认仅允许主工作区；预建的 Git linked worktree 需显式传入 `--allow-worktree`。
 - **OpenAI Codex CLI**：已安装并登录（已实测 `codex-cli 0.154.0`，其他版本请先自测），可通过 `codex --version` 与 `codex login status` 验证
 
 ## 快速安装
@@ -86,14 +86,14 @@ node scripts/install.mjs --uninstall --project /path/to/your-repo
 安装后在 Antigravity 对话中用自然语言委派即可按需激活 `codex-worker`，例如：
 
 - “先让 Codex 只读评审一下 `src/core` 的状态机设计，列出问题和改进建议，不要改文件。”
-- “把任务交给 Codex 实现，允许修改 `Assets/Scripts/Combat/DamageCalculator.cs`。”
+- “把任务交给 Codex 实现，允许修改 `src/combat/damage_calculator.ts`。”
 
 工作流闭环：
 1. Antigravity 确认基线与工具边界，将目标、可写路径白名单、平台禁令与验收标准写入项目外 UTF-8 任务书；
 2. Antigravity 在目标项目根目录执行 `run.mjs`（默认前台阻塞，配合宿主后台唤醒）；
 3. Codex 在沙箱中执行并按 `delivery.schema.json` 输出结构化结果；
 4. 主控先验执行完整性（`integrity_ok`），再验三态语义一致性；若返回 `blocked`，决策后带上一轮 `id` 续接同一线程；
-5. 返回 `ready_for_review` 后，主控独立核对真实 `git diff`、未跟踪文件与测试证据，再完成 Unity MCP 刷新编译 / Web 浏览器实机检查 / 微信开发者工具验收。
+5. 返回 `ready_for_review` 后，主控独立核对真实 `git diff`、未跟踪文件与测试证据，再完成目标平台的编译/测试/浏览器或编辑器验收。
 
 #### 在目标项目中启用默认委派（可选项目规则模板）
 
@@ -105,7 +105,7 @@ node scripts/install.mjs --uninstall --project /path/to/your-repo
 - Antigravity 负责需求分析、架构规划、任务书编写、Code Review、编译/界面验收与 Git 提交/推送。
 - 所有非微小的编码、重构、修复与测试，一律通过 `codex-worker` 的 `write` 模式委派给 Codex CLI 执行；用户明确禁止委派时，以用户指令为准。
 - Codex 严禁执行 `git commit`、`git push`、`git checkout`、`git switch`、`git reset`、`git stash` 等 Git 写操作。
-- Unity 项目始终禁止 Git worktree（含嵌套 Unity 工程）；非 Unity 轻量项目仅在显式授权 `--allow-worktree` 时才可使用预建外部 worktree，Codex 不得自行创建或切换 worktree。
+- 重型编辑器/大缓存或单实例工具链项目禁止 Git worktree；轻量仓库仅在显式授权 `--allow-worktree` 时才可使用预建外部 worktree，Codex 不得自行创建或切换 worktree。
 ```
 
 ### 直接通过命令行调用
@@ -122,7 +122,7 @@ node ~/.gemini/config/skills/codex-worker/run.mjs write /path/to/task.md
 # 续接上一轮对话线程（自动校验仓库、分支、完整性并提取 thread_id）
 node ~/.gemini/config/skills/codex-worker/run.mjs write /path/to/followup.md "$PREV_RUN_UUID"
 
-# 非 Unity 轻量项目：在预先创建的 Git linked worktree 中显式隔离运行（Unity 项目始终硬拦截）
+# 适合并行隔离的轻量项目：在预建的 Git linked worktree 根目录显式运行
 node ~/.gemini/config/skills/codex-worker/run.mjs --allow-worktree write /path/to/task.md
 node ~/.gemini/config/skills/codex-worker/run.mjs --allow-worktree handoff "$STOPPED_RUN_UUID" /path/to/handoff.md
 

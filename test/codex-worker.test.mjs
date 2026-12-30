@@ -595,7 +595,6 @@ process.stdin.on('end', () => {
         // Verify npm-js fallback works when no native exists in PATH
         const envFallback = stateEnv(stateDir, { PATH: `${pathDir1}${path.delimiter}${gitDir}` });
         delete envFallback.CODEX_WORKER_BIN;
-        delete envFallback.UNITY_CODEX_BIN;
         const r1 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env: envFallback });
         assert.equal(r1.status, 0, r1.stderr);
         const j1 = JSON.parse(r1.stdout);
@@ -615,7 +614,6 @@ process.stdin.on('end', () => {
 
         const envWithEvilFirst = stateEnv(stateDir, { PATH: `${pathDirEvil}${path.delimiter}${pathDir1}${path.delimiter}${gitDir}` });
         delete envWithEvilFirst.CODEX_WORKER_BIN;
-        delete envWithEvilFirst.UNITY_CODEX_BIN;
         const r2 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env: envWithEvilFirst });
         assert.equal(r2.status, 0, r2.stderr);
         const j2 = JSON.parse(r2.stdout);
@@ -995,7 +993,7 @@ process.stdin.on('end', () => {
     }
 });
 
-test('run.mjs: --allow-worktree allows non-Unity linked worktree, blocks nested Unity & sibling-tree leaks, and isolates locks (v0.3.0)', async () => {
+test('run.mjs: --allow-worktree allows linked worktrees on named branches, rejects detached HEAD and sibling-tree leaks, and isolates locks (v0.3.0)', async () => {
     const tmp = makeTempDir('cw-wt-');
     try {
         const repoDir = initTempGitRepo(tmp, 'main-repo');
@@ -1029,7 +1027,7 @@ process.stdin.on('end', () => {
         // 1. Without --allow-worktree -> still rejected by default
         assert.notEqual(runNode(runScript, ['review', taskPath], { cwd: wtDir, env }).status, 0);
 
-        // 2. With --allow-worktree on non-Unity linked worktree -> succeeds!
+        // 2. With --allow-worktree on a linked worktree with a named branch -> succeeds!
         const wtRun = runNode(runScript, ['--allow-worktree', 'review', taskPath], { cwd: wtDir, env });
         assert.equal(wtRun.status, 0, wtRun.stderr);
         const wtJson = JSON.parse(wtRun.stdout);
@@ -1065,20 +1063,12 @@ process.stdin.on('end', () => {
         assert.equal(mainRes.code, 0);
         assert.equal(linkedRes.code, 0);
 
-        // 6. Nested Unity project inside repo -> worktree MUST be forbidden even with --allow-worktree!
-        const unityRepo = initTempGitRepo(tmp, 'unity-nested');
-        fs.mkdirSync(path.join(unityRepo, 'Client', 'ProjectSettings'), { recursive: true });
-        fs.mkdirSync(path.join(unityRepo, 'Client', 'Packages'), { recursive: true });
-        fs.writeFileSync(path.join(unityRepo, 'Client', 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.0\n');
-        fs.writeFileSync(path.join(unityRepo, 'Client', 'Packages', 'manifest.json'), '{}\n');
-        execFileSync('git', ['add', 'Client'], { cwd: unityRepo, windowsHide: true });
-        execFileSync('git', ['commit', '-m', 'add nested unity project'], { cwd: unityRepo, windowsHide: true });
-
-        const unityWt = path.join(tmp, 'unity-wt');
-        execFileSync('git', ['worktree', 'add', '-b', 'u-wt', unityWt, 'HEAD'], { cwd: unityRepo, windowsHide: true });
-        const unityRes = runNode(runScript, ['--allow-worktree', 'review', taskPath], { cwd: unityWt, env });
-        assert.notEqual(unityRes.status, 0);
-        assert.ok(unityRes.stderr.includes('Unity'), `Expected Unity rejection error, got: ${unityRes.stderr}`);
+        // 6. With --allow-worktree, a linked worktree with detached HEAD still fails.
+        const detachedWt = path.join(tmp, 'detached-wt');
+        execFileSync('git', ['worktree', 'add', '--detach', detachedWt, 'HEAD'], { cwd: repoDir, windowsHide: true });
+        const detachedRes = runNode(runScript, ['--allow-worktree', 'review', taskPath], { cwd: detachedWt, env });
+        assert.notEqual(detachedRes.status, 0);
+        assert.match(detachedRes.stderr, /ref HEAD is not a symbolic ref/);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }

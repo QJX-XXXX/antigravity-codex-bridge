@@ -257,36 +257,6 @@ function listRegisteredWorktrees() {
     return paths;
 }
 
-function detectUnityProject(workspaceRoot) {
-    if (
-        fs.statSync(path.join(workspaceRoot, 'Assets'), { throwIfNoEntry: false })?.isDirectory() &&
-        fs.statSync(path.join(workspaceRoot, 'Packages'), { throwIfNoEntry: false })?.isDirectory() &&
-        fs.statSync(path.join(workspaceRoot, 'ProjectSettings'), { throwIfNoEntry: false })?.isDirectory()
-    ) {
-        return 'root (Assets/Packages/ProjectSettings)';
-    }
-    try {
-        const tree = git('ls-tree', '-r', '--name-only', 'HEAD');
-        const versionPrefixes = new Set();
-        const manifestPrefixes = new Set();
-        for (const rawLine of tree.split(/\r?\n/)) {
-            const line = rawLine.trim();
-            if (!line) continue;
-            if (line === 'ProjectSettings/ProjectVersion.txt' || line.endsWith('/ProjectSettings/ProjectVersion.txt')) {
-                versionPrefixes.add(line.slice(0, line.length - 'ProjectSettings/ProjectVersion.txt'.length));
-            } else if (line === 'Packages/manifest.json' || line.endsWith('/Packages/manifest.json')) {
-                manifestPrefixes.add(line.slice(0, line.length - 'Packages/manifest.json'.length));
-            }
-        }
-        for (const prefix of versionPrefixes) {
-            if (manifestPrefixes.has(prefix)) {
-                return prefix ? `nested (${prefix.replace(/\/$/, '')})` : 'root (ProjectSettings/ProjectVersion.txt)';
-            }
-        }
-    } catch { /* ignore */ }
-    return null;
-}
-
 function inspectWorkspace({ allowWorktree = false } = {}) {
     assert(
         !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE && !process.env.GIT_COMMON_DIR,
@@ -320,12 +290,9 @@ function inspectWorkspace({ allowWorktree = false } = {}) {
 
     const head = headRev();
     const currentBranch = branch();
-    const unitySignal = detectUnityProject(root);
 
     if (worktreeKind === 'linked') {
-        assert(!unitySignal, `Git worktrees are forbidden for Unity projects (detected ${unitySignal})`);
-        assert(allowWorktree,
-            'Git linked worktrees require explicit --allow-worktree (only supported for non-Unity projects)');
+        assert(allowWorktree, 'Git linked worktrees require explicit --allow-worktree');
     }
 
     const repositoryKey = createHash('sha256')
@@ -398,7 +365,7 @@ function resolveNativeFromNpmEntry(codexJsPath) {
 // Resolve direct native executable first, or fall back to npm JS entry point.
 // Never interpolate task text into a shell.
 function cli() {
-    const explicit = process.env.CODEX_WORKER_BIN || process.env.UNITY_CODEX_BIN;
+    const explicit = process.env.CODEX_WORKER_BIN;
     const candidates = explicit
         ? [explicit]
         : (process.env.PATH || '').split(path.delimiter)
