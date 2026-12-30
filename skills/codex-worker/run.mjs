@@ -48,7 +48,7 @@ function resolveNearestRealpath(targetPath) {
 
 function isInsideOrEqual(parentPath, childPath) {
     const rel = path.relative(normalizeForCompare(parentPath), normalizeForCompare(childPath));
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
 function resolveHomeDir() {
@@ -139,22 +139,34 @@ function cli() {
                 ? [path.join(p, 'codex.exe'), path.join(p, 'node_modules/@openai/codex/bin/codex.js')]
                 : [path.join(p, 'codex'), path.join(p, 'node_modules/@openai/codex/bin/codex.js')]);
 
+    let jsFallback = null;
     for (const candidate of candidates) {
         let resolvedCandidate = candidate;
         try { resolvedCandidate = fs.realpathSync(candidate); } catch { /* keep candidate */ }
         const isJs = /\.m?js$/i.test(resolvedCandidate);
         if (win && !isJs && !/\.exe$/i.test(resolvedCandidate)) continue;
         if (!isUsableBinary(candidate, isJs)) continue;
+        if (!explicit && isInsideOrEqual(root, resolvedCandidate)) continue;
         if (isJs) {
-            // If explicitly overridden (e.g. test mock or custom wrapper), keep it as-is.
             if (!explicit) {
                 const nativeBin = resolveNativeFromNpmEntry(resolvedCandidate);
-                if (nativeBin) return { argv: [nativeBin], launcher_kind: 'native' };
+                if (nativeBin) {
+                    let nativeReal = nativeBin;
+                    try { nativeReal = fs.realpathSync(nativeBin); } catch { /* keep nativeBin */ }
+                    if (!isInsideOrEqual(root, nativeReal)) {
+                        return { argv: [nativeBin], launcher_kind: 'native' };
+                    }
+                }
+                if (!jsFallback) {
+                    jsFallback = { argv: [process.execPath, candidate], launcher_kind: 'npm-js' };
+                }
+                continue;
             }
             return { argv: [process.execPath, candidate], launcher_kind: 'npm-js' };
         }
         return { argv: [candidate], launcher_kind: 'native' };
     }
+    if (jsFallback) return jsFallback;
     throw new Error('Codex binary not found. Set CODEX_WORKER_BIN to an absolute codex executable or codex.js path');
 }
 
@@ -464,7 +476,6 @@ async function executeWorker(id) {
 
         out.stderr_tail = tail;
         out.thread_match = !!out.thread_id && (!cfg.resume || cfg.resume === out.thread_id);
-        out.logs_may_be_truncated = out.drain_timed_out || Boolean(out.log_error) || Boolean(out.stream_error);
     } catch (e) {
         out.wrapper_error = e.message;
     } finally {
@@ -475,6 +486,8 @@ async function executeWorker(id) {
             try { fs.closeSync(errorsFd); } catch (e) { out.log_error = out.log_error || e.message; }
         }
     }
+
+    out.logs_may_be_truncated = out.drain_timed_out || Boolean(out.log_error) || Boolean(out.stream_error);
 
     if (!out.wrapper_error) {
         const resultPath = file('result.json');

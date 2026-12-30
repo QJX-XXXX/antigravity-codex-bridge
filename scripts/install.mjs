@@ -9,6 +9,8 @@ const SKILL_NAME = 'codex-worker';
 const INSTALLER_ID = 'antigravity-codex-bridge';
 const MANIFEST_NAME = '.codex-worker-install.json';
 const REQUIRED_FILES = ['SKILL.md', 'run.mjs', 'delivery.schema.json', 'README.md'];
+const REQUIRED_FILE_SET = new Set(REQUIRED_FILES);
+const SHA256_RE = /^[a-f0-9]{64}$/i;
 const KNOWN_FLAGS = new Set(['--global', '--project', '--link', '--force', '--uninstall', '-h', '--help']);
 const win = process.platform === 'win32';
 
@@ -59,7 +61,7 @@ function resolveNearestRealpath(targetPath) {
 
 function isInsideOrEqual(parentPath, childPath) {
     const rel = path.relative(normalizeForCompare(parentPath), normalizeForCompare(childPath));
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
 function sha256File(filePath) {
@@ -164,11 +166,22 @@ function inspectManagedInstall(destDir, sourceReal) {
     if (
         manifest?.installer !== INSTALLER_ID ||
         manifest?.skill !== SKILL_NAME ||
+        manifest?.schema_version !== 1 ||
         !manifest?.files ||
         typeof manifest.files !== 'object' ||
         Array.isArray(manifest.files)
     ) {
         throw new Error(`Refusing to modify directory with unrecognized manifest: ${manifestPath}`);
+    }
+
+    const fileEntries = Object.entries(manifest.files);
+    if (fileEntries.length === 0) {
+        throw new Error(`Refusing to modify directory with empty manifest file list: ${manifestPath}`);
+    }
+    for (const [name, hash] of fileEntries) {
+        if (!REQUIRED_FILE_SET.has(name) || typeof hash !== 'string' || !SHA256_RE.test(hash)) {
+            throw new Error(`Refusing to modify directory with invalid manifest entry (${name}): ${manifestPath}`);
+        }
     }
 
     const managedNames = new Set(Object.keys(manifest.files));
@@ -220,14 +233,17 @@ function removeManagedDirectory(destDir, info) {
 }
 
 function stageInstallation(baseDir, link, sourceReal) {
-    const stageDir = path.join(baseDir, `${SKILL_NAME}.install-${randomUUID().slice(0, 8)}`);
+    const stageDir = path.join(baseDir, `${SKILL_NAME}.install-${randomUUID()}`);
+    let created = false;
     try {
         if (link) {
             const linkType = win ? 'junction' : 'dir';
             fs.symlinkSync(sourceReal, stageDir, linkType);
+            created = true;
             return { stageDir, linkType };
         }
         fs.mkdirSync(stageDir, { recursive: false });
+        created = true;
         const hashes = {};
         for (const file of REQUIRED_FILES) {
             const src = path.join(sourceReal, file);
@@ -249,7 +265,7 @@ function stageInstallation(baseDir, link, sourceReal) {
         }
         return { stageDir, linkType: null };
     } catch (e) {
-        cleanupTemp(stageDir);
+        if (created) cleanupTemp(stageDir);
         throw e;
     }
 }
@@ -340,24 +356,34 @@ function main() {
             throw e;
         }
     } else {
-        const backupDir = path.join(baseDir, `${SKILL_NAME}.backup-${randomUUID().slice(0, 8)}`);
+        const backupDir = path.join(baseDir, `${SKILL_NAME}.backup-${randomUUID()}`);
         let movedOld = false;
         try {
             fs.renameSync(destDir, backupDir);
             movedOld = true;
             fs.renameSync(stageDir, destDir);
         } catch (e) {
+            let rollbackNote = '';
             if (movedOld && !fs.lstatSync(destDir, { throwIfNoEntry: false })) {
-                try { fs.renameSync(backupDir, destDir); } catch { /* leave backup for manual recovery */ }
+                try {
+                    fs.renameSync(backupDir, destDir);
+                    rollbackNote = ' (previous installation restored)';
+                } catch (rbErr) {
+                    rollbackNote = ` (rollback failed: ${rbErr.message}; previous installation preserved at ${backupDir})`;
+                }
             }
             cleanupTemp(stageDir);
-            throw e;
+            throw new Error(`Failed to replace existing installation: ${e.message}${rollbackNote}`);
         }
-        if (existingInfo.kind === 'symlink') {
-            fs.unlinkSync(backupDir);
-        } else {
-            const backupInfo = inspectManagedInstall(backupDir, sourceReal);
-            removeManagedDirectory(backupDir, backupInfo);
+        try {
+            if (existingInfo.kind === 'symlink') {
+                fs.unlinkSync(backupDir);
+            } else {
+                const backupInfo = inspectManagedInstall(backupDir, sourceReal);
+                removeManagedDirectory(backupDir, backupInfo);
+            }
+        } catch (cleanupErr) {
+            console.error(`Warning: new installation succeeded, but cleanup of backup failed (${backupDir}): ${cleanupErr.message}`);
         }
     }
 

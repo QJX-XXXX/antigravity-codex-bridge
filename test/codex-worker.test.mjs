@@ -365,8 +365,13 @@ process.stdin.on('end', () => {
         const runHome = path.dirname(receipt.dir);
         const lockPath = path.join(runHome, 'active.lock');
 
-        // Give worker 1 a moment to claim and spawn
-        await new Promise(r => setTimeout(r, 150));
+        // Poll for worker.claim instead of fixed sleep
+        const claimPath = path.join(receipt.dir, 'worker.claim');
+        for (let i = 0; i < 40; i++) {
+            if (fs.existsSync(claimPath)) break;
+            await new Promise(r => setTimeout(r, 25));
+        }
+        assert.ok(fs.existsSync(claimPath), 'Expected worker.claim to be created by worker 1');
 
         // Attempt duplicate --worker invocation with same run id
         const dup = runNode(runScript, ['--worker', receipt.id], { cwd: repoDir, env });
@@ -458,9 +463,11 @@ test('run.mjs: rejects Git worktree, state dir inside repo, and GIT_DIR env over
         const taskPath = path.join(tmp, 'task.md');
         fs.writeFileSync(taskPath, 'Guard test', 'utf8');
 
-        // 1. State dir inside repo rejected
+        // 1. State dir inside repo rejected (including double-dot prefix like ..state)
         const insideEnv = stateEnv(path.join(repoDir, '.state'));
         assert.notEqual(runNode(runScript, ['dir'], { cwd: repoDir, env: insideEnv }).status, 0);
+        const dotDotInsideEnv = stateEnv(path.join(repoDir, '..state'));
+        assert.notEqual(runNode(runScript, ['dir'], { cwd: repoDir, env: dotDotInsideEnv }).status, 0);
 
         // 2. Relative state dir rejected
         const relEnv = stateEnv('.relative-state');
@@ -517,6 +524,102 @@ process.stdin.on('end', () => {
         const codes = [a.code, b.code].sort((x, y) => x - y);
         assert.equal(codes[0], 0, 'One concurrent run must succeed');
         assert.notEqual(codes[1], 0, 'Second concurrent run must fail on active.lock');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('install.mjs: rejects tampered manifest schema_version, unknown file keys, and invalid hashes (v0.1.1 P1)', () => {
+    const tmp = makeTempDir('cw-inst-man-');
+    try {
+        const proj = path.join(tmp, 'proj');
+        const dest = path.join(proj, '.agents', 'skills', 'codex-worker');
+        fs.mkdirSync(proj);
+        assert.equal(runNode(installScript, ['--project', proj]).status, 0);
+
+        const manifestPath = path.join(dest, '.codex-worker-install.json');
+        const orig = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+        // Wrong schema_version
+        fs.writeFileSync(manifestPath, JSON.stringify({ ...orig, schema_version: 99 }));
+        assert.notEqual(runNode(installScript, ['--uninstall', '--project', proj]).status, 0);
+
+        // Unknown file key in manifest
+        fs.writeFileSync(manifestPath, JSON.stringify({
+            ...orig,
+            files: { ...orig.files, 'extra.txt': 'a'.repeat(64) }
+        }));
+        assert.notEqual(runNode(installScript, ['--uninstall', '--project', proj]).status, 0);
+
+        // Invalid hash format
+        fs.writeFileSync(manifestPath, JSON.stringify({
+            ...orig,
+            files: { ...orig.files, 'run.mjs': 'not-a-sha256' }
+        }));
+        assert.notEqual(runNode(installScript, ['--uninstall', '--project', proj]).status, 0);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: PATH auto-discovery ignores repo-internal symlinks and prefers native over earlier npm-js (v0.1.1 P1)', () => {
+    const tmp = makeTempDir('cw-path-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Check PATH discovery', 'utf8');
+
+        // Earlier PATH dir with npm-js entry pointing to a harmless mock
+        const pathDir1 = path.join(tmp, 'bin1');
+        const npmBinDir = path.join(pathDir1, 'node_modules', '@openai', 'codex', 'bin');
+        fs.mkdirSync(npmBinDir, { recursive: true });
+        writeMockScript(npmBinDir, 'codex.js', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '88888888-9999-4aaa-8bbb-cccccccccccc' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review', summary: 'from npm-js', changed_files: [],
+        tests: [], blocked_questions: [], remaining: []
+    }));
+});
+`);
+
+        const gitLoc = execFileSync(win ? 'where.exe' : 'which', ['git'], { encoding: 'utf8', windowsHide: true })
+            .trim().split(/\r?\n/)[0];
+        const gitDir = path.dirname(gitLoc);
+
+        // Verify npm-js fallback works when no native exists in PATH
+        const envFallback = stateEnv(stateDir, { PATH: `${pathDir1}${path.delimiter}${gitDir}` });
+        delete envFallback.CODEX_WORKER_BIN;
+        delete envFallback.UNITY_CODEX_BIN;
+        const r1 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env: envFallback });
+        assert.equal(r1.status, 0, r1.stderr);
+        const j1 = JSON.parse(r1.stdout);
+        assert.equal(j1.launcher_kind, 'npm-js');
+
+        // Earlier PATH dir whose codex.js points inside the untrusted repo MUST be skipped
+        const repoEvilDir = path.join(repoDir, 'evil_bin');
+        fs.mkdirSync(repoEvilDir, { recursive: true });
+        const evilJs = writeMockScript(repoEvilDir, 'codex.js', 'process.exit(99);');
+        const pathDirEvil = path.join(tmp, 'bin-evil');
+        const evilLinkParent = path.join(pathDirEvil, 'node_modules', '@openai', 'codex', 'bin');
+        fs.mkdirSync(evilLinkParent, { recursive: true });
+        // Junction/dir symlink to repoEvilDir -> resolves back inside repo
+        fs.rmSync(evilLinkParent, { recursive: true, force: true });
+        fs.symlinkSync(repoEvilDir, evilLinkParent, win ? 'junction' : 'dir');
+        assert.ok(fs.existsSync(evilJs));
+
+        const envWithEvilFirst = stateEnv(stateDir, { PATH: `${pathDirEvil}${path.delimiter}${pathDir1}${path.delimiter}${gitDir}` });
+        delete envWithEvilFirst.CODEX_WORKER_BIN;
+        delete envWithEvilFirst.UNITY_CODEX_BIN;
+        const r2 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env: envWithEvilFirst });
+        assert.equal(r2.status, 0, r2.stderr);
+        const j2 = JSON.parse(r2.stdout);
+        assert.equal(j2.integrity_ok, true);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
