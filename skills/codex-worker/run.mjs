@@ -717,10 +717,10 @@ function releaseLock(id) {
 
 function policyForMode(mode) {
     if (mode === 'review') {
-        return ['--sandbox', 'read-only', '-c', 'approval_policy="never"', '-c', 'approvals_reviewer="user"'];
+        return ['--sandbox', 'read-only', '-c', 'approval_policy="never"', '--approvals-reviewer', 'user'];
     }
     if (mode === 'write') {
-        return ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '-c', 'approvals_reviewer="user"'];
+        return ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"', '--approvals-reviewer', 'user'];
     }
     if (mode === 'write-auto') {
         return ['--approve-for-me'];

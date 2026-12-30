@@ -122,8 +122,8 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
 
 | 模式 | Codex 参数 | 适用场景 |
 | --- | --- | --- |
-| `review` | `--sandbox read-only -c approval_policy="never" -c approvals_reviewer="user"` | 只读架构讨论、风险排查、代码审阅 |
-| `write` | `--sandbox workspace-write -c approval_policy="never" -c approvals_reviewer="user"` | 标准编码、重构、修复与测试（默认写模式） |
+| `review` | `--sandbox read-only -c approval_policy="never" --approvals-reviewer user` | 只读架构讨论、风险排查、代码审阅 |
+| `write` | `--sandbox workspace-write -c approval_policy="never" --approvals-reviewer user` | 标准编码、重构、修复与测试（默认写模式） |
 | `write-auto` | `--approve-for-me` | 仅限用户明确授权自动审批时使用（自动审批复核 + workspace-write），可能扩大实际访问范围 |
 
 - **二进制查找**：优先直连原生 `codex.exe` / `codex`（发现 npm 入口 `codex.js` 时会自动解析对应平台子包内的原生二进制，消除中间层 Node 启动器），解析不到时再回退 `npm-js` 模式，并在 `pid.json` 与 `exit.json` 中记录 `launcher_kind`（`native` / `npm-js`）。如需显式指定，设置环境变量 `CODEX_WORKER_BIN`为绝对路径。

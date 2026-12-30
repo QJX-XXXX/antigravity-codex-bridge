@@ -1041,6 +1041,9 @@ process.stdin.on('end', () => {
         const cap = JSON.parse(fs.readFileSync(path.join(tmp, 'acct-b-env.json'), 'utf8'));
         assert.equal(cap.codex_home, acct2Home);
         assert.ok(cap.args.includes('-m') && cap.args.includes('o3'));
+        const reviewerIdx = cap.args.indexOf('--approvals-reviewer');
+        assert.ok(reviewerIdx !== -1 && cap.args[reviewerIdx + 1] === 'user');
+        assert.ok(!cap.args.includes('approvals_reviewer="user"'));
         const effortIdx = cap.args.indexOf('--effort');
         assert.ok(effortIdx !== -1 && cap.args[effortIdx + 1] === 'high');
         assert.ok(cap.args.includes('-p') && cap.args.includes('deep'));
@@ -1099,6 +1102,9 @@ process.stdin.on('end', () => {
         const cap = JSON.parse(fs.readFileSync(capFile, 'utf8'));
         assert.equal(cap.codex_home, acctBackup);
         assert.ok(cap.args.includes('-m') && cap.args.includes('light-model'));
+        const reviewerIdx = cap.args.indexOf('--approvals-reviewer');
+        assert.ok(reviewerIdx !== -1 && cap.args[reviewerIdx + 1] === 'user');
+        assert.ok(!cap.args.includes('approvals_reviewer="user"'));
         const effortIdx = cap.args.indexOf('--effort');
         assert.ok(effortIdx !== -1 && cap.args[effortIdx + 1] === 'low');
     } finally {
