@@ -624,3 +624,180 @@ process.stdin.on('end', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('run.mjs: live stderr progress, secret redaction, --progress=off, and safe transcript.md (v0.2.0)', () => {
+    const tmp = makeTempDir('cw-viz-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Inspect code with ```fence``` inside', 'utf8');
+
+        const mockEvents = writeMockScript(tmp, 'mock-events.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '99999999-aaaa-4bbb-8ccc-dddddddddddd' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Checking auth Bearer super_secret_token_abcdef123456' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'git status --short', exit_code: 0, aggregated_output: 'clean\\n' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review',
+        summary: 'All good',
+        changed_files: [],
+        tests: [{ check: 'lint', result: 'passed', evidence: '0 issues' }],
+        blocked_questions: [],
+        remaining: []
+    }));
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockEvents });
+        const r1 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env });
+        assert.equal(r1.status, 0, r1.stderr);
+        const j1 = JSON.parse(r1.stdout);
+        assert.equal(j1.integrity_ok, true);
+        assert.ok(j1.started_at && j1.finished_at);
+        assert.ok(r1.stderr.includes('[codex] Checking auth Bearer [REDACTED]'));
+        assert.ok(!r1.stderr.includes('super_secret_token_abcdef123456'));
+        assert.ok(r1.stderr.includes('[cmd exit=0] git status --short'));
+        assert.ok(r1.stderr.includes('[codex-worker] done integrity_ok=true'));
+
+        assert.ok(j1.transcript_path && fs.existsSync(j1.transcript_path));
+        const md = fs.readFileSync(j1.transcript_path, 'utf8');
+        assert.ok(md.includes('````text'), 'Dynamic fence must escape triple backticks in task.md');
+        assert.ok(md.includes('Bearer [REDACTED]'));
+        assert.ok(!md.includes('super_secret_token_abcdef123456'));
+        assert.ok(md.includes('codex resume 99999999-aaaa-4bbb-8ccc-dddddddddddd'));
+
+        // --progress=off suppresses live [codex]/[cmd] stderr lines while keeping stdout JSON clean
+        const r2 = runNode(runScript, ['--progress=off', 'review', taskPath], { cwd: repoDir, env });
+        assert.equal(r2.status, 0, r2.stderr);
+        assert.ok(!r2.stderr.includes('[codex]'));
+        assert.ok(!r2.stderr.includes('[cmd exit=0]'));
+        assert.equal(JSON.parse(r2.stdout).integrity_ok, true);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('monitor.mjs: enforces Host/Origin/Token security, serves sanitized run data and SSE stream (v0.2.0)', async () => {
+    const http = await import('node:http');
+    const { createMonitorServer } = await import('../scripts/monitor.mjs');
+
+    const tmp = makeTempDir('cw-mon-');
+    let server = null;
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Monitor test <script>alert(1)</script>', 'utf8');
+
+        const mockOk = writeMockScript(tmp, 'mock-mon.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'aaaaaaaa-1111-4222-8333-444444444444' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Working on task gho_1234567890abcdefghij' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review',
+        summary: 'Monitor ok',
+        changed_files: [],
+        tests: [],
+        blocked_questions: [],
+        remaining: []
+    }));
+});
+`);
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockOk });
+        const runRes = runNode(runScript, ['review', taskPath], { cwd: repoDir, env });
+        assert.equal(runRes.status, 0, runRes.stderr);
+        const runData = JSON.parse(runRes.stdout);
+        const runsRoot = path.join(stateDir, 'CodexWorkerRuns');
+        const projectKey = path.basename(path.dirname(runData.dir));
+
+        const monitor = createMonitorServer({ runsRoot, allowedKey: projectKey, port: 0 });
+        server = monitor.server;
+        const { port } = await monitor.listen();
+
+        const rawReq = (reqPath, headers = {}) => new Promise((resolve, reject) => {
+            const req = http.request({ host: '127.0.0.1', port, path: reqPath, method: 'GET', headers }, res => {
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', c => { body += c; });
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+            });
+            req.on('error', reject);
+            req.end();
+        });
+
+        // 1. HTML shell serves with strict CSP & security headers
+        const homeRes = await rawReq('/');
+        assert.equal(homeRes.status, 200);
+        assert.ok(homeRes.headers['content-security-policy']?.includes("frame-ancestors 'none'"));
+        assert.equal(homeRes.headers['x-content-type-options'], 'nosniff');
+
+        // 2. Host header DNS rebinding protection -> 403
+        const badHost = await rawReq('/api/projects', { Host: `evil.example:${port}`, 'X-Monitor-Token': monitor.token });
+        assert.equal(badHost.status, 403);
+
+        // 3. Cross-origin / null Origin rejected -> 403
+        const badOrigin = await rawReq('/api/projects', { Origin: 'http://evil.example', 'X-Monitor-Token': monitor.token });
+        assert.equal(badOrigin.status, 403);
+        const nullOrigin = await rawReq('/api/projects', { Origin: 'null', 'X-Monitor-Token': monitor.token });
+        assert.equal(nullOrigin.status, 403);
+
+        // 4. Unauthenticated API & SSE rejected -> 401
+        assert.equal((await rawReq('/api/projects')).status, 401);
+        assert.equal((await rawReq('/api/stream')).status, 401);
+        assert.equal((await rawReq('/api/projects', { 'X-Monitor-Token': 'wrong' })).status, 401);
+
+        // 5. Authorized /api/projects & /api/run returns sanitized data
+        const projRes = await rawReq('/api/projects', { 'X-Monitor-Token': monitor.token });
+        assert.equal(projRes.status, 200);
+        const projJson = JSON.parse(projRes.body);
+        assert.equal(projJson.projects.length, 1);
+        assert.equal(projJson.projects[0].key, projectKey);
+
+        const detailRes = await rawReq(`/api/run/${projectKey}/${runData.id}`, { 'X-Monitor-Token': monitor.token });
+        assert.equal(detailRes.status, 200);
+        const detail = JSON.parse(detailRes.body);
+        assert.equal(detail.result.status, 'ready_for_review');
+        assert.ok(detail.events.some(e => e.text?.includes('[REDACTED]')));
+        assert.ok(!JSON.stringify(detail).includes('gho_1234567890abcdefghij'));
+
+        // 6. Path traversal / unknown run rejected -> 404
+        assert.equal((await rawReq('/api/run/../../../etc/passwd', { 'X-Monitor-Token': monitor.token })).status, 404);
+
+        // 7. Authorized SSE stream delivers initial projects event
+        const firstChunk = await new Promise((resolve, reject) => {
+            const req = http.request({
+                host: '127.0.0.1',
+                port,
+                path: '/api/stream',
+                headers: { 'X-Monitor-Token': monitor.token }
+            }, res => {
+                assert.equal(res.statusCode, 200);
+                res.setEncoding('utf8');
+                res.once('data', chunk => {
+                    req.destroy();
+                    resolve(chunk);
+                });
+            });
+            req.on('error', reject);
+            req.end();
+        });
+        assert.ok(firstChunk.startsWith('data: '));
+        const ssePayload = JSON.parse(firstChunk.slice(6).trim());
+        assert.equal(ssePayload.type, 'projects');
+        assert.equal(ssePayload.projects.length, 1);
+    } finally {
+        if (server) await new Promise(r => server.close(r));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

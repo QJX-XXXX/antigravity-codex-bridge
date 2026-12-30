@@ -87,9 +87,12 @@ if ((Test-Path -LiteralPath $done) -and -not (Test-Path -LiteralPath $lockFile))
 }
 ```
 
-### 4. 在 Codex CLI 中直接回看历史线程
+### 4. 可视化进度、对话实录与本地看板
 
-非交互式 `codex exec` 会话保存在本机 `$CODEX_HOME/sessions/` 下，默认不会列在 Codex 桌面客户端侧边栏，但可随时用日志目录下的 `thread_id.txt` 在终端原生接管查看：
+- **实时 `stderr` 进度**：前台模式默认开启 `--progress=auto`（可用 `--progress=off` 关闭，`--detach` 默认关闭），在 `stderr` 实时输出 `[codex]` / `[cmd exit=...]` 精简摘要并脱敏常见令牌，不污染 `stdout` JSON。
+- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
+- **本地实时 Web 看板**：在仓库目录运行 `node scripts/monitor.mjs --open`（或 `--all-projects --open`），即可在浏览器实时查看多轮串联的双 Agent 对话流。
+- **终端交互回看**：非交互式 `codex exec` 会话默认不会列在 Codex 桌面客户端侧边栏，可随时用 `thread_id.txt` 原生接管：
 
 ```powershell
 codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw).Trim()
@@ -111,7 +114,7 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
 - Windows：`%LOCALAPPDATA%\CodexWorkerRuns\<repo-hash>\`
 - macOS / Linux：`$XDG_STATE_HOME/CodexWorkerRuns/<repo-hash>/`（默认 `~/.local/state/CodexWorkerRuns/<repo-hash>/`）
 
-日志目录按执行阶段依次生成 `run.json`、`task.md`、`worker.claim`、`before.txt`、`pid.json`、`events.jsonl`、`stderr.log`、`thread_id.txt`、`result.json`、`after.txt`、`exit.json`（`--detach` 另有 `wrapper.log`）。早期失败时部分文件可能尚未生成。日志可能包含源码片段、任务正文与命令输出，请仅本地留存并按需手工清理（不要随意删除仍在续接中的运行目录）。
+日志目录按执行阶段依次生成 `run.json`、`task.md`、`worker.claim`、`before.txt`、`pid.json`、`events.jsonl`、`stderr.log`、`thread_id.txt`、`result.json`、`after.txt`、`transcript.md`、`exit.json`（`--detach` 另有 `wrapper.log`）。早期失败时部分文件可能尚未生成。日志可能包含源码片段、任务正文与命令输出，请仅本地留存并按需手工清理（不要随意删除仍在续接中的运行目录）。
 
 - **三层状态与退出码**：
   - **执行完整性（`integrity_ok`）**：要求 `exit_code === 0`、`signal === null`、无 `wrapper_error`/`stdin_error`/`git_error`/`log_error`/`stream_error`/`write_ownership_uncertain`，且 `same_branch`、`same_head`、`thread_match`、`schema_ok` 全为 `true`。前台模式下 `integrity_ok === false` 时 `run.mjs` 必返回非零退出码；

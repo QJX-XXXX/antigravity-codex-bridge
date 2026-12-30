@@ -18,6 +18,135 @@ const VALID_MODES = new Set(['review', 'write', 'write-auto']);
 const GIT_TIMEOUT_MS = 30_000;
 const DRAIN_TIMEOUT_MS = 1_000;
 const MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024;
+const MAX_PROGRESS_CHARS = 240;
+const MAX_TRANSCRIPT_BYTES = 512 * 1024;
+const MAX_TRANSCRIPT_EVENTS = 300;
+const VALID_PROGRESS = new Set(['auto', 'on', 'off']);
+
+let stderrBroken = false;
+process.stderr.on('error', () => { stderrBroken = true; });
+
+function stripControlChars(text) {
+    if (typeof text !== 'string') return '';
+    return text
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+}
+
+function redactSecrets(text) {
+    if (typeof text !== 'string') return '';
+    return text
+        .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+        .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED]')
+        .replace(/(Authorization\s*:\s*)([^\r\n]+)/gi, '$1[REDACTED]');
+}
+
+function safeOneLine(text, maxLen = MAX_PROGRESS_CHARS) {
+    const clean = redactSecrets(stripControlChars(text)).replace(/\s+/g, ' ').trim();
+    return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+function fenceFor(text) {
+    const matches = String(text || '').match(/`+/g);
+    const maxRun = matches ? Math.max(...matches.map(m => m.length)) : 0;
+    return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
+function writeProgressLine(enabled, line) {
+    if (!enabled || stderrBroken || !process.stderr.writable) return;
+    try {
+        // Drop progress instead of buffering unboundedly under backpressure
+        if (process.stderr.writableLength > 64 * 1024) return;
+        process.stderr.write(`${line}\n`);
+    } catch {
+        stderrBroken = true;
+    }
+}
+
+function buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result }) {
+    const parts = [];
+    parts.push(`# Codex Worker 运行实录\n`);
+    parts.push([
+        `- **运行 ID**：\`${out.id}\``,
+        `- **线程 ID**：${out.thread_id ? `\`${out.thread_id}\`` : '（未建立）'}`,
+        `- **上一轮 ID**：${out.previous_run_id ? `\`${out.previous_run_id}\`` : '（首轮）'}`,
+        `- **项目路径**：\`${out.root}\``,
+        `- **分支 / 模式 / 启动器**：\`${out.branch}\` / \`${out.mode}\` / \`${out.launcher_kind}\``,
+        `- **时间**：\`${out.started_at || ''}\` → \`${out.finished_at || ''}\``,
+        `- **执行完整性**：\`integrity_ok=${out.integrity_ok}\`（\`exit_code=${out.exit_code}\`，\`same_branch=${out.same_branch}\`，\`same_head=${out.same_head}\`，\`schema_ok=${out.schema_ok}\`）`,
+        `- **交付状态**：${result?.status ? `\`${result.status}\`` : '（无有效交付）'}`,
+        ...(out.thread_id ? [`- **终端交互回看**：\`codex resume ${out.thread_id}\``] : [])
+    ].join('\n'));
+
+    const cleanTask = stripControlChars(taskText || '').trim();
+    const taskFence = fenceFor(cleanTask);
+    parts.push(`\n## 1. Antigravity → Codex 派单任务书\n\n${taskFence}text\n${cleanTask}\n${taskFence}`);
+
+    parts.push(`\n## 2. Codex 执行过程轨迹\n`);
+    if (traceEvents.length === 0) {
+        parts.push('（无公开消息或命令事件）');
+    } else {
+        let filtered = traceEvents;
+        if (result && filtered.length > 0) {
+            const last = filtered[filtered.length - 1];
+            if (last.kind === 'message') {
+                try {
+                    const p = JSON.parse(last.text.trim());
+                    if (p && p.status === result.status && typeof p.summary === 'string') {
+                        filtered = filtered.slice(0, -1);
+                    }
+                } catch { /* keep */ }
+            }
+        }
+        for (const ev of filtered) {
+            if (ev.kind === 'message') {
+                const f = fenceFor(ev.text);
+                parts.push(`### Codex 消息\n\n${f}text\n${ev.text}\n${f}`);
+            } else if (ev.kind === 'command') {
+                const outSnippet = ev.output ? `\n\n输出预览：\n${fenceFor(ev.output)}text\n${ev.output}\n${fenceFor(ev.output)}` : '';
+                parts.push(`- **命令**（\`exit=${ev.exit_code}\`）：\`${safeOneLine(ev.command, 300)}\`${outSnippet}`);
+            } else if (ev.kind === 'notice') {
+                parts.push(`- **提示**：${safeOneLine(ev.text, 400)}`);
+            }
+        }
+    }
+
+    parts.push(`\n## 3. 结构化交付与诊断\n`);
+    if (result) {
+        const sumFence = fenceFor(result.summary || '');
+        parts.push(`**状态**：\`${result.status}\`\n\n${sumFence}text\n${stripControlChars(result.summary || '')}\n${sumFence}`);
+        if (Array.isArray(result.blocked_questions) && result.blocked_questions.length > 0) {
+            parts.push('\n### 阻塞问题\n' + result.blocked_questions.map(q => `- ${safeOneLine(q, 500)}`).join('\n'));
+        }
+        if (Array.isArray(result.changed_files) && result.changed_files.length > 0) {
+            parts.push('\n### 声明改动文件\n' + result.changed_files.map(f => `- \`${safeOneLine(f, 300)}\``).join('\n'));
+        }
+        if (Array.isArray(result.tests) && result.tests.length > 0) {
+            parts.push('\n### 测试记录\n' + result.tests.map(t =>
+                `- \`[${t.result}]\` ${safeOneLine(t.check, 200)} — ${safeOneLine(t.evidence, 400)}`
+            ).join('\n'));
+        }
+        if (Array.isArray(result.remaining) && result.remaining.length > 0) {
+            parts.push('\n### 剩余项 / 建议\n' + result.remaining.map(r => `- ${safeOneLine(r, 500)}`).join('\n'));
+        }
+    } else {
+        parts.push(`（未获得合法交付 JSON：\`schema_error=${out.schema_error || 'none'}\`，\`wrapper_error=${out.wrapper_error || 'none'}\`）`);
+    }
+
+    if (out.drain_timed_out || out.logs_may_be_truncated || out.write_ownership_uncertain) {
+        parts.push(`\n> 诊断标记：\`drain_timed_out=${out.drain_timed_out}\`，\`logs_may_be_truncated=${out.logs_may_be_truncated}\`，\`write_ownership_uncertain=${Boolean(out.write_ownership_uncertain)}\``);
+    }
+
+    let doc = parts.join('\n\n') + '\n';
+    const buf = Buffer.from(doc, 'utf8');
+    if (buf.length > MAX_TRANSCRIPT_BYTES) {
+        const note = '\n\n---\n（实录超过 512 KiB，已截断；完整原始记录请查阅同目录 events.jsonl 与 result.json）\n';
+        const limit = MAX_TRANSCRIPT_BYTES - Buffer.byteLength(note, 'utf8');
+        doc = new StringDecoder('utf8').write(buf.subarray(0, Math.max(0, limit))) + note;
+    }
+    return doc;
+}
 
 const read = f => new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(f));
 const json = f => JSON.parse(read(f));
@@ -184,15 +313,25 @@ function parseArgs(argv) {
     if (argv[0] === '--worker' && argv.length === 2) return { kind: 'worker', id: argv[1] };
     let detach = false;
     let allowFailedResume = false;
+    let progress = 'auto';
     let optionsEnded = false;
     const positional = [];
-    for (const arg of argv) {
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
         if (!optionsEnded && arg === '--') {
             optionsEnded = true;
         } else if (!optionsEnded && arg === '--detach') {
             detach = true;
         } else if (!optionsEnded && arg === '--allow-failed-resume') {
             allowFailedResume = true;
+        } else if (!optionsEnded && arg.startsWith('--progress=')) {
+            const val = arg.slice('--progress='.length);
+            assert(VALID_PROGRESS.has(val), `Invalid --progress value: ${val} (expected auto|on|off)`);
+            progress = val;
+        } else if (!optionsEnded && arg === '--progress') {
+            const val = argv[++i];
+            assert(VALID_PROGRESS.has(val), `Invalid --progress value: ${val} (expected auto|on|off)`);
+            progress = val;
         } else if (!optionsEnded && arg.startsWith('-')) {
             throw new Error(`Unknown option: ${arg}`);
         } else {
@@ -201,8 +340,8 @@ function parseArgs(argv) {
     }
     const [mode, task, previous, ...extra] = positional;
     assert(VALID_MODES.has(mode) && task && !extra.length,
-        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs dir');
-    return { kind: 'run', detach, allowFailedResume, mode, task, previous };
+        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs dir');
+    return { kind: 'run', detach, allowFailedResume, progress, mode, task, previous };
 }
 
 function writeAllSync(fd, buf) {
@@ -237,15 +376,16 @@ function policyForMode(mode) {
     throw new Error(`Unsupported mode: ${mode}`);
 }
 
-async function executeWorker(id) {
+async function executeWorker(id, { progressEnabled = false } = {}) {
     const file = fileFor(id);
     assert(!fs.existsSync(file('exit.json')), 'Run already finalized');
 
     // One-time claim prevents duplicate worker execution for the same run id.
     // Never release active.lock if claiming fails.
+    const startedAt = new Date().toISOString();
     fs.writeFileSync(file('worker.claim'), JSON.stringify({
         runner_pid: process.pid,
-        claimed_at: new Date().toISOString()
+        claimed_at: startedAt
     }, null, 2), { flag: 'wx' });
 
     assert.equal(read(lock), id, 'Active lock does not match run id');
@@ -265,6 +405,8 @@ async function executeWorker(id) {
         mode: cfg.mode,
         launcher_kind: launcherKind,
         runner_pid: process.pid,
+        started_at: cfg.started_at || startedAt,
+        finished_at: null,
         previous_run_id: cfg.previous_run_id || null,
         resume_thread_id: cfg.resume || null,
         thread_id: null,
@@ -288,6 +430,8 @@ async function executeWorker(id) {
     let errorsFd = null;
     let childSpawned = false;
     let childExited = false;
+    let taskText = '';
+    const traceEvents = [];
 
     try {
         assert(root === cfg.root && branch() === cfg.branch, 'Workspace root or branch changed before worker start');
@@ -306,13 +450,14 @@ async function executeWorker(id) {
             ...(cfg.resume ? ['resume', cfg.resume] : []),
             '-'
         ];
+        taskText = read(file('task.md'));
         const prompt = [
             '本轮范围以末尾任务为准。只在当前项目工作。禁止 Git 写操作（commit、push、checkout、switch、reset、stash 等）、创建项目副本或 worktree、或派生外部代理；同时严格遵守任务中列出的所有禁止事项。',
             cfg.mode === 'review'
                 ? '只读评审，禁止修改、创建或删除任何文件。'
                 : '仅可修改或创建任务中明确允许的文件路径；若任务未明确列出可写路径或范围不清，停止并返回 status=blocked。',
             '严格按输出 JSON Schema 返回结果：changed_files 只列本轮实际改动的仓库相对路径；tests 逐项给出 check、result（passed/failed/not_run）和 evidence（未运行写 not_run 及原因）；需要主控决策或信息缺失时停止，设 status=blocked 并填写 blocked_questions；其他未完成项设 status=incomplete 并填写 remaining；全部完成待验收设 status=ready_for_review；无内容字段用空数组。',
-            read(file('task.md'))
+            taskText
         ].join('\n\n');
 
         eventsFd = fs.openSync(file('events.jsonl'), 'w');
@@ -358,10 +503,42 @@ async function executeWorker(id) {
             }
             if (ev && ev.type === 'thread.started' && uuid.test(ev.thread_id) && !out.thread_id) {
                 out.thread_id = ev.thread_id;
+                writeProgressLine(progressEnabled, `[codex-worker] thread=${ev.thread_id}`);
                 try {
                     fs.writeFileSync(file('thread_id.txt'), ev.thread_id);
                 } catch (e) {
                     out.log_error = out.log_error || e.message;
+                }
+            }
+            if (ev && ev.type === 'item.completed' && ev.item) {
+                const it = ev.item;
+                if (it.type === 'agent_message' && typeof it.text === 'string') {
+                    const clean = redactSecrets(stripControlChars(it.text));
+                    if (traceEvents.length < MAX_TRANSCRIPT_EVENTS) {
+                        traceEvents.push({ kind: 'message', text: clean.slice(0, 16384) });
+                    }
+                    const trimmedMsg = clean.trim();
+                    if (!(trimmedMsg.startsWith('{') && trimmedMsg.includes('"status"'))) {
+                        writeProgressLine(progressEnabled, `[codex] ${safeOneLine(trimmedMsg)}`);
+                    }
+                } else if (it.type === 'command_execution') {
+                    const cmdText = redactSecrets(stripControlChars(String(it.command || '')));
+                    const outText = redactSecrets(stripControlChars(String(it.aggregated_output || ''))).slice(0, 4096);
+                    if (traceEvents.length < MAX_TRANSCRIPT_EVENTS) {
+                        traceEvents.push({
+                            kind: 'command',
+                            command: cmdText.slice(0, 1024),
+                            exit_code: typeof it.exit_code === 'number' ? it.exit_code : null,
+                            output: outText
+                        });
+                    }
+                    writeProgressLine(progressEnabled, `[cmd exit=${it.exit_code ?? '?'}] ${safeOneLine(cmdText, 180)}`);
+                } else if (it.type === 'error' && typeof it.message === 'string') {
+                    const noticeText = redactSecrets(stripControlChars(it.message));
+                    if (traceEvents.length < MAX_TRANSCRIPT_EVENTS) {
+                        traceEvents.push({ kind: 'notice', text: noticeText.slice(0, 1024) });
+                    }
+                    writeProgressLine(progressEnabled, `[notice] ${safeOneLine(noticeText)}`);
                 }
             }
             if (ev && ev.type === 'turn.completed') {
@@ -521,6 +698,7 @@ async function executeWorker(id) {
         out.write_ownership_uncertain = true;
     }
 
+    out.finished_at = new Date().toISOString();
     out.integrity_ok =
         out.exit_code === 0 &&
         out.signal === null &&
@@ -535,8 +713,25 @@ async function executeWorker(id) {
         out.thread_match === true &&
         out.schema_ok === true;
 
+    // Optional presentation artifact: failures here NEVER alter integrity_ok, exit_code, or lock release.
+    try {
+        const transcriptPath = file('transcript.md');
+        const transcriptTmp = file('transcript.tmp');
+        const md = buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result: parsedResult });
+        fs.writeFileSync(transcriptTmp, md, 'utf8');
+        fs.renameSync(transcriptTmp, transcriptPath);
+        out.transcript_path = transcriptPath;
+    } catch (e) {
+        out.presentation_warning = e.message;
+    }
+
     save(file('exit.tmp'), out);
     fs.renameSync(file('exit.tmp'), file('exit.json'));
+
+    writeProgressLine(
+        progressEnabled,
+        `[codex-worker] done integrity_ok=${out.integrity_ok} exit_code=${out.exit_code} status=${parsedResult?.status || 'none'}`
+    );
 
     if ((!childSpawned || childExited) && !out.write_ownership_uncertain) {
         releaseLock(id);
@@ -574,7 +769,8 @@ if (cmd.kind === 'dir') {
             head: currentHead,
             mode: cmd.mode,
             cli: resolvedCli.argv,
-            launcher_kind: resolvedCli.launcher_kind
+            launcher_kind: resolvedCli.launcher_kind,
+            started_at: new Date().toISOString()
         };
 
         if (cmd.previous !== undefined) {
@@ -626,8 +822,12 @@ if (cmd.kind === 'dir') {
         }
 
         if (!cmd.detach) {
-            process.stderr.write(`[codex-worker] started id=${id} mode=${cmd.mode} launcher=${config.launcher_kind} dir=${file('.')}\n`);
-            const { out, result } = await executeWorker(id);
+            const progressEnabled = cmd.progress === 'on' || cmd.progress === 'auto';
+            writeProgressLine(
+                true,
+                `[codex-worker] started id=${id} mode=${cmd.mode} launcher=${config.launcher_kind} dir=${file('.')}`
+            );
+            const { out, result } = await executeWorker(id, { progressEnabled });
             console.log(JSON.stringify({ ...out, result }, null, 2));
             if (out.integrity_ok) {
                 process.exitCode = 0;

@@ -49,7 +49,8 @@ node "<skill-dir>/run.mjs" write "<TASK>"
 node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
 ```
 
-- **默认前台阻塞模式（推荐）**：在 Antigravity `run_command` 中直接执行，脚本保持前台阻塞直到直接子进程退出、完成有界日志排空、落盘 `exit.json` 并按安全策略释放 `active.lock`，随后向 stdout 输出包含 `exit.json` 字段与解析后 `result` 的完整 JSON。若宿主支持异步后台任务（如 Antigravity 终端超时转后台），可在完成后自动唤醒，无需手动轮询；若宿主不支持自动唤醒，再由主控检查 `exit.json`。
+- **默认前台阻塞模式（推荐）**：在 Antigravity `run_command` 中直接执行，脚本保持前台阻塞直到直接子进程退出、完成有界日志排空、落盘 `transcript.md` 与 `exit.json` 并按安全策略释放 `active.lock`，随后向 stdout 输出包含 `exit.json` 字段与解析后 `result` 的完整 JSON。前台默认开启 `--progress=auto` 将脱敏后的实时进度打印到 `stderr`（不污染 `stdout` JSON），方便用户随时展开后台任务查看直播；若宿主支持异步后台任务（如 Antigravity 终端超时转后台），可在完成后自动唤醒。
+- **过程透明约定**：Antigravity 派单前应向用户简要说明本轮交给 Codex 的目标与可写文件范围；收单后在汇报中附带可点击的 `transcript_path`（`transcript.md`）链接，方便用户随时审阅完整来回。
 - **手动后台模式**：仅在人工终端操作需要立即返回时追加 `--detach`，脚本立即输出 `{ id, dir, runner_pid, detached: true }`。
 - **失败任务续接**：默认仅允许续接 `integrity_ok === true` 的上一轮记录；确需从异常中断的线程恢复时，主控须先核查日志并显式传入 `--allow-failed-resume`。
 - **权限模式**：默认只用 `review`（`read-only`）或 `write`（`workspace-write`）。仅在用户明确授权自动审批时才可使用 `write-auto`（`--approve-for-me`），严禁默认扩大权限或改写用户全局配置。

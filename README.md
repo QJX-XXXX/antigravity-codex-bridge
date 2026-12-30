@@ -9,7 +9,8 @@
 - **按需激活，低干扰**：封装为标准 Antigravity Skill（`codex-worker`），仅在用户明确委派或项目规则开启协作时加载（用户禁止指令始终优先），不污染普通对话与全局提示词。
 - **单目录安全，适配符合前置要求的 Unity 与通用 Git 主仓库**：硬拦截 Git Worktree、游离 HEAD 与外部 `GIT_DIR` 覆盖，在当前具名本地分支以单写者秩序工作，保护 Unity `Library/` 缓存与唯一 Editor / MCP 连接；同时支持 Web 前端、Node.js、微信小游戏等项目。
 - **前台阻塞优先，兼容宿主异步唤醒**：`run.mjs` 默认前台阻塞运行，直接配合支持后台任务自动唤醒的宿主（如 Antigravity）；结束后向 stdout 输出完整 JSON 摘要（含 `integrity_ok` 与解析后的 `result`），同时保留 `--detach` 供人工终端后台调用。
-- **零依赖确定性包装器**：单文件 Node.js（ESM）封装 UTF-8 stdin 投喂（避免任务正文经过 shell 参数转义）、优先直连原生 `codex.exe` / `codex` 二进制、`active.lock` + `worker.claim` 双重防重入、Windows 孙进程管道有界排空与截断观测、`--output-schema` 校验及项目外日志落盘；不做脆弱的错误文案正则状态机，所有原始异常透传主控。
+- **零依赖确定性包装器**：单文件 Node.js（ESM）封装 UTF-8 stdin 投喂（避免任务正文经过 shell 参数转义）、全局优先直连原生 `codex.exe` / `codex` 二进制、`active.lock` + `worker.claim` 双重防重入、Windows 孙进程管道有界排空与截断观测、`--output-schema` 校验及项目外日志落盘；不做脆弱的错误文案正则状态机，所有原始异常透传主控。
+- **双 Agent 对话可视化（无黑盒）**：前台执行时通过 `stderr` 实时输出精简进度流（不污染 `stdout` 纯净 JSON），每轮自动生成安全有界的 Markdown 对话实录 `transcript.md`，并提供零依赖只读本地实时看板 `scripts/monitor.mjs`（按项目与 `thread_id` 自动串联多轮对话，支持 SSE 实时直播与一键复制 `codex resume`）。
 - **严格主控验收**：内置三态结构化交付（`ready_for_review` / `blocked` / `incomplete`），支持显式线程 ID 续接（禁止 `--last`），严禁自动 `git commit` / `git push`。
 
 ## 安全边界与前置前提（必读）
@@ -28,7 +29,8 @@ antigravity-codex-bridge/
 │       ├── delivery.schema.json   # 三态结构化交付 JSON Schema
 │       └── README.md              # Skill 内部速查与排错手册
 ├── scripts/
-│   └── install.mjs                # 跨平台安全安装与卸载脚本（含受管清单校验）
+│   ├── install.mjs                # 跨平台安全安装与卸载脚本（含受管清单校验）
+│   └── monitor.mjs                # 零依赖只读本地实时对话看板（127.0.0.1 + SSE）
 ├── test/
 │   └── codex-worker.test.mjs      # 零依赖 node:test 自动化回归测试套
 ├── LICENSE                        # MIT License
@@ -114,9 +116,27 @@ node ~/.gemini/config/skills/codex-worker/run.mjs --detach review /path/to/task.
 node ~/.gemini/config/skills/codex-worker/run.mjs dir
 ```
 
+## 双 Agent 实时可视化看板（`monitor.mjs`）
+
+为了避免派单过程变成黑盒，仓库内置三层零依赖可视化能力（原始日志仍是唯一事实来源，展示层异常绝不影响执行完整性与锁状态）：
+
+1. **实时终端进度流**：`run.mjs` 前台模式默认开启 `--progress=auto`，向 `stderr` 实时打印脱敏后的 Codex 消息与命令退出码（`--detach` 默认关闭，`--progress=off` 可手动关闭），`stdout` 始终保持 100% 纯净 JSON。
+2. **自动生成单轮对话实录**：每轮结束在运行目录原子生成 `transcript.md`（含任务书、Codex 执行轨迹、结构化交付表与交互回看命令），可直接在编辑器中点击打开。
+3. **本地实时 Web 对话看板（推荐分屏常驻）**：
+
+```bash
+# 仅观察当前项目（随机端口，自动输出带随机访问令牌的本机 URL，--open 自动打开浏览器）
+node scripts/monitor.mjs --open
+
+# 跨项目浏览 CodexWorkerRuns 下的全部记录
+node scripts/monitor.mjs --all-projects --open
+```
+
+看板安全边界：仅监听 `127.0.0.1`、强制 `Host` / `Origin` 同源校验、高熵随机令牌通过 URL fragment 注入并由前端立即从地址栏清除、全页面零 `innerHTML` + 严格 CSP、严格只读（不启停 Codex、不触碰 `active.lock`）。
+
 ## 自动化回归测试
 
-仓库内置零依赖 `node:test` 回归测试套（使用本地模拟 Codex 脚本，不消耗真实 Codex 额度）：
+仓库内置零依赖 `node:test` 回归测试套（使用本地模拟 Codex 脚本，不消耗真实 Codex 额度；测试仅在系统临时目录创建与清理临时 Git 仓库、worktree 与本地回环监听）：
 
 ```bash
 node --test test/codex-worker.test.mjs
