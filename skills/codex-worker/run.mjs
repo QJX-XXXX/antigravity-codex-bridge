@@ -16,10 +16,10 @@ const win = process.platform === 'win32';
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const VALID_MODES = new Set(['review', 'write', 'write-auto']);
 const VALID_REASONING = new Set(['low', 'medium', 'high', 'xhigh']);
-const VALID_TIERS = new Set(['fast', 'balanced', 'deep']);
+const VALID_TIERS = new Set(['light', 'standard', 'deep']);
 const DEFAULT_TIERS = {
-    fast: { reasoning: 'low' },
-    balanced: { reasoning: 'medium' },
+    light: { reasoning: 'low' },
+    standard: { reasoning: 'medium' },
     deep: { reasoning: 'high' }
 };
 const GIT_TIMEOUT_MS = 30_000;
@@ -482,16 +482,17 @@ function parseArgs(argv) {
             progress = val;
         } else if (!optionsEnded && (arg === '--tier' || arg.startsWith('--tier='))) {
             tier = readOptVal(arg, '--tier', idxRef);
-            assert(VALID_TIERS.has(tier), `Invalid --tier value: ${tier} (expected fast|balanced|deep)`);
+            assert(VALID_TIERS.has(tier), `Invalid --tier value: ${tier} (expected light|standard|deep)`);
         } else if (!optionsEnded && (arg === '--account' || arg.startsWith('--account='))) {
             account = readOptVal(arg, '--account', idxRef);
             assert(account && !/[\s\0]/.test(account), `Invalid --account name: ${account}`);
         } else if (!optionsEnded && (arg === '--model' || arg.startsWith('--model='))) {
             model = readOptVal(arg, '--model', idxRef);
             assert(model && !/[\s\0]/.test(model), `Invalid --model value: ${model}`);
-        } else if (!optionsEnded && (arg === '--reasoning' || arg.startsWith('--reasoning='))) {
-            reasoning = readOptVal(arg, '--reasoning', idxRef);
-            assert(VALID_REASONING.has(reasoning), `Invalid --reasoning value: ${reasoning} (expected low|medium|high|xhigh)`);
+        } else if (!optionsEnded && (arg === '--reasoning' || arg.startsWith('--reasoning=') || arg === '--effort' || arg.startsWith('--effort='))) {
+            const flagName = arg.startsWith('--effort') ? '--effort' : '--reasoning';
+            reasoning = readOptVal(arg, flagName, idxRef);
+            assert(VALID_REASONING.has(reasoning), `Invalid ${flagName} value: ${reasoning} (expected low|medium|high|xhigh)`);
         } else if (!optionsEnded && (arg === '--profile' || arg.startsWith('--profile='))) {
             profile = readOptVal(arg, '--profile', idxRef);
             assert(profile && !/[\s\0]/.test(profile), `Invalid --profile value: ${profile}`);
@@ -508,7 +509,7 @@ function parseArgs(argv) {
     }
     const [mode, task, previous, ...extra] = positional;
     assert(VALID_MODES.has(mode) && task && !extra.length,
-        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--tier fast|balanced|deep] [--account NAME] [--model M] [--reasoning low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
+        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--tier light|standard|deep] [--account NAME] [--model M] [--reasoning|--effort low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
     assert(!(handoffFrom && previous !== undefined),
         '--handoff-from starts a fresh thread and cannot be combined with PREVIOUS_RUN_UUID resume');
 

@@ -950,7 +950,7 @@ test('run.mjs: --tier and --account resolve from local config (~/.codex-worker.j
         const cfgFile = path.join(tmp, 'worker-config.json');
         fs.writeFileSync(cfgFile, JSON.stringify({
             tiers: {
-                fast: { model: 'light-model', reasoning: 'low' },
+                light: { model: 'light-model', reasoning: 'low' },
                 deep: { model: 'heavy-model', reasoning: 'high' }
             },
             accounts: {
@@ -976,13 +976,13 @@ process.stdin.on('end', () => {
 });
 `);
 
-        const r = runNode(runScript, ['--tier', 'fast', '--account', 'backup', 'review', taskPath], {
+        const r = runNode(runScript, ['--tier', 'light', '--account', 'backup', 'review', taskPath], {
             cwd: repoDir,
             env: stateEnv(stateDir, { CODEX_WORKER_BIN: mock, CODEX_WORKER_CONFIG: cfgFile })
         });
         assert.equal(r.status, 0, r.stderr);
         const j = JSON.parse(r.stdout);
-        assert.equal(j.tier, 'fast');
+        assert.equal(j.tier, 'light');
         assert.equal(j.account, 'backup');
         assert.equal(j.model, 'light-model');
         assert.equal(j.reasoning, 'low');

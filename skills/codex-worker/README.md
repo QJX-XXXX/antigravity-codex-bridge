@@ -100,10 +100,12 @@ codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw
 
 ### 5. 模型路由与额度耗尽换号无缝续接
 
-- **按任务指定模型 / 推理强度**（默认遵循用户 `~/.codex/config.toml`，不强制覆盖）：
+- **按任务动态调整推理强度 / 临时指定模型**（默认动态沿用用户 `~/.codex/config.toml` 当前模型与 `service_tier`，不写死模型名、不开启高消耗 `service_tier="fast"`）：
   ```powershell
-  node $run --model o3 --reasoning high review $task
-  node $run --profile fast write $task
+  node $run --tier light review $task       # 简单任务：低推理 low，省额度
+  node $run --tier standard write $task     # 常规开发：中推理 medium
+  node $run --tier deep review $task        # 复杂架构/疑难排查：高推理 high
+  node $run --profile custom write $task    # 可选复用 Codex profile
   ```
 - **额度耗尽换号续接（不丢半成品、不报跨号线程错误）**：
   1. 切换账号：在终端运行 `codex logout` 后 `codex login`；或者为不同账号准备独立的 `CODEX_HOME` 目录（首次用 `$env:CODEX_HOME="D:\codex-acct2"; codex login` 登录），派单时直接加 `--codex-home D:\codex-acct2`（或环境变量 `CODEX_WORKER_HOME`）一秒切号。

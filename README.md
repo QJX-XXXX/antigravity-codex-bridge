@@ -115,12 +115,12 @@ node ~/.gemini/config/skills/codex-worker/run.mjs --detach review /path/to/task.
 # 查看当前仓库对应的项目外运行日志目录
 node ~/.gemini/config/skills/codex-worker/run.mjs dir
 
-# 按任务复杂度自动分级路由（可在 ~/.codex-worker.json 自定义各档模型与多账号目录）
-node ~/.gemini/config/skills/codex-worker/run.mjs --tier fast review /path/to/simple-task.md
+# 按任务复杂度动态调整推理强度（默认始终动态沿用 ~/.codex/config.toml 当前模型，不写死模型名、不开启 fast 计费档）
+node ~/.gemini/config/skills/codex-worker/run.mjs --tier light review /path/to/simple-task.md
 node ~/.gemini/config/skills/codex-worker/run.mjs --tier deep review /path/to/arch-review.md
 
-# 也可显式指定模型、推理强度或 Profile（默认沿用 ~/.codex/config.toml）
-node ~/.gemini/config/skills/codex-worker/run.mjs --model o3 --reasoning high review /path/to/task.md
+# 也可显式指定模型、推理强度或 Profile（仅当次生效）
+node ~/.gemini/config/skills/codex-worker/run.mjs --reasoning high review /path/to/task.md
 
 # 额度耗尽后换号无缝续接（生成交接任务书 -> 用新账号开新线程继续，看板自动串联时间线）
 node ~/.gemini/config/skills/codex-worker/run.mjs handoff "$STOPPED_RUN_UUID" /path/to/handoff.md

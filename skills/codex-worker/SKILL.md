@@ -53,12 +53,13 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
 - **过程透明约定**：Antigravity 派单前应向用户简要说明本轮交给 Codex 的目标与可写文件范围；收单后在汇报中附带可点击的 `transcript_path`（`transcript.md`）链接，方便用户随时审阅完整来回。
 - **手动后台模式**：仅在人工终端操作需要立即返回时追加 `--detach`，脚本立即输出 `{ id, dir, runner_pid, detached: true }`。
 - **失败任务续接**：默认仅允许续接 `integrity_ok === true` 的上一轮记录；确需从异常中断的线程恢复时，主控须先核查日志并显式传入 `--allow-failed-resume`。
-- **任务分级自动路由（`--tier`）与子代理策略**：
-  - Antigravity 应根据任务复杂度自动选择 `--tier`（由本机 `~/.codex-worker.json` 或默认档位映射，绝不修改用户全局 `config.toml`）：
-    - `--tier fast`：单文件小修补、简单定位/查询、局部轻度评审 → 自动走轻量模型/低推理（`low`），省额度提速；
-    - `--tier balanced`（默认）：常规功能开发、多文件重构、标准测试与审阅 → 沿用默认模型与中等推理（`medium`）；
-    - `--tier deep`：复杂架构设计、跨模块疑难 Bug、安全/并发深度评审 → 高推理（`high`）。
-  - 也可按用户明确要求传 `--model` / `--reasoning` / `--profile` 覆盖档位。
+- **动态模型跟随、推理强度分级（`--tier`）与子代理策略**：
+  - **动态跟随最新模型、不写死模型名、不开启高消耗 `service_tier="fast"`**：默认不覆盖用户 `~/.codex/config.toml` 当前选定的模型与 `service_tier`（用户随时切到新发布模型即可自动生效，零配置维护）。
+  - Antigravity 按任务复杂度动态调整推理强度（`--tier`，仅调整 `model_reasoning_effort`，也可由用户可选在 `~/.codex-worker.json` 覆盖）：
+    - `--tier light`（低推理 `low`）：单文件小修补、简单定位/查询、局部轻度只读检查 → 省额度提速；
+    - `--tier standard`（中推理 `medium`，默认）：常规功能开发、多文件重构、标准测试与审阅；
+    - `--tier deep`（高推理 `high`）：复杂架构设计、跨模块疑难 Bug、安全/并发深度评审。
+  - 仅在用户当次明确指定模型或 Profile 时才临时传 `--model` / `--profile`，严禁修改用户全局 `config.toml`。
   - **子代理沿用 Codex 原生配置**：不额外叠加第二套多 Agent 编排器；只读评审允许 Codex 原生子代理并行探索，写模式须保持单目录、禁用 worktree 并严格遵守可写路径白名单。
 - **权限模式**：默认只用 `review`（`read-only`）或 `write`（`workspace-write`）。仅在用户明确授权自动审批时才可使用 `write-auto`（`--approve-for-me`），严禁默认扩大权限或改写用户全局配置。
 - **等待期禁令**：Codex 运行期间，主控可做只读分析，但严禁写入目标项目文件、切分支、操作 Unity MCP 或重复派发任务。若进程意外中断留下 `active.lock`，按同目录 `README.md` 排查后再由用户确认清理，严禁私自删锁。
