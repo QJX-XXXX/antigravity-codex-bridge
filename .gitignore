@@ -1,0 +1,19 @@
+# Local private handoff & scratch notes (never commit to public repo)
+.local/
+scratch/
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Node & logs
+node_modules/
+*.log
+npm-debug.log*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example

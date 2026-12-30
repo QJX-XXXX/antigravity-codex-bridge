@@ -1,0 +1,523 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(testDir, '..');
+const runScript = path.join(repoRoot, 'skills', 'codex-worker', 'run.mjs');
+const installScript = path.join(repoRoot, 'scripts', 'install.mjs');
+const sourceSkillDir = path.join(repoRoot, 'skills', 'codex-worker');
+const win = process.platform === 'win32';
+
+function makeTempDir(prefix) {
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function stateEnv(stateRoot, extra = {}) {
+    const env = { ...process.env, ...extra };
+    delete env.GIT_DIR;
+    delete env.GIT_WORK_TREE;
+    delete env.GIT_INDEX_FILE;
+    if (win) env.LOCALAPPDATA = stateRoot;
+    else env.XDG_STATE_HOME = stateRoot;
+    return env;
+}
+
+function initTempGitRepo(baseDir, name = 'repo') {
+    const repoDir = path.join(baseDir, name);
+    fs.mkdirSync(repoDir, { recursive: true });
+    const git = (...args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', windowsHide: true });
+    git('init', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const value = 1;\n', 'utf8');
+    git('add', 'app.js');
+    git('commit', '-m', 'init');
+    return repoDir;
+}
+
+function runNode(scriptPath, args, opts = {}) {
+    return spawnSync(process.execPath, [scriptPath, ...args], {
+        encoding: 'utf8',
+        windowsHide: true,
+        ...opts
+    });
+}
+
+function writeMockScript(dir, name, code) {
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, code, 'utf8');
+    return filePath;
+}
+
+test('install.mjs: copy, manifest, force copy<->link, and clean uninstall', () => {
+    const tmp = makeTempDir('cw-inst-');
+    try {
+        const proj = path.join(tmp, 'proj');
+        fs.mkdirSync(proj);
+        const dest = path.join(proj, '.agents', 'skills', 'codex-worker');
+
+        // Copy install
+        let res = runNode(installScript, ['--project', proj]);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(fs.existsSync(path.join(dest, 'run.mjs')));
+        assert.ok(fs.existsSync(path.join(dest, '.codex-worker-install.json')));
+
+        // Replace copy -> link
+        res = runNode(installScript, ['--project', proj, '--link', '--force']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(fs.lstatSync(dest).isSymbolicLink());
+
+        // Replace link -> copy
+        res = runNode(installScript, ['--project', proj, '--force']);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(!fs.lstatSync(dest).isSymbolicLink());
+        assert.ok(fs.existsSync(path.join(dest, '.codex-worker-install.json')));
+
+        // Clean uninstall
+        res = runNode(installScript, ['--uninstall', '--project', proj]);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(!fs.existsSync(dest));
+        assert.ok(fs.existsSync(path.join(sourceSkillDir, 'run.mjs')));
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('install.mjs: protects unmanaged dirs and preserves custom/modified user files (P0-01)', () => {
+    const tmp = makeTempDir('cw-inst-safe-');
+    try {
+        const proj = path.join(tmp, 'proj');
+        const dest = path.join(proj, '.agents', 'skills', 'codex-worker');
+        fs.mkdirSync(dest, { recursive: true });
+        fs.writeFileSync(path.join(dest, 'custom.txt'), 'user data');
+
+        // Refuse uninstall & force on unmanaged dir
+        let res = runNode(installScript, ['--uninstall', '--project', proj]);
+        assert.notEqual(res.status, 0);
+        assert.ok(fs.existsSync(path.join(dest, 'custom.txt')));
+
+        res = runNode(installScript, ['--project', proj, '--force']);
+        assert.notEqual(res.status, 0);
+        assert.ok(fs.existsSync(path.join(dest, 'custom.txt')));
+
+        // Clean start with managed install, then add custom file + modify SKILL.md
+        fs.rmSync(dest, { recursive: true, force: true });
+        res = runNode(installScript, ['--project', proj]);
+        assert.equal(res.status, 0, res.stderr);
+        fs.writeFileSync(path.join(dest, 'custom-rules.md'), 'keep me');
+        fs.appendFileSync(path.join(dest, 'SKILL.md'), '\n# user edit\n');
+
+        // --force must refuse when user files exist or managed files were modified
+        res = runNode(installScript, ['--project', proj, '--force']);
+        assert.notEqual(res.status, 0);
+        assert.ok(fs.existsSync(path.join(dest, 'custom-rules.md')));
+
+        // --uninstall removes unmodified managed files and preserves custom/modified ones
+        res = runNode(installScript, ['--uninstall', '--project', proj]);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(!fs.existsSync(path.join(dest, 'run.mjs')));
+        assert.ok(!fs.existsSync(path.join(dest, 'README.md')));
+        assert.ok(fs.existsSync(path.join(dest, 'custom-rules.md')));
+        assert.ok(fs.existsSync(path.join(dest, 'SKILL.md')));
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('install.mjs: blocks ancestor symlink/junction pointing to source skills dir (P0-01)', () => {
+    const tmp = makeTempDir('cw-inst-anc-');
+    try {
+        const proj = path.join(tmp, 'proj');
+        const agentsDir = path.join(proj, '.agents');
+        fs.mkdirSync(agentsDir, { recursive: true });
+        const skillsLink = path.join(agentsDir, 'skills');
+        fs.symlinkSync(path.join(repoRoot, 'skills'), skillsLink, win ? 'junction' : 'dir');
+
+        let res = runNode(installScript, ['--uninstall', '--project', proj]);
+        assert.notEqual(res.status, 0);
+        assert.ok(fs.existsSync(path.join(sourceSkillDir, 'run.mjs')));
+
+        res = runNode(installScript, ['--project', proj, '--force']);
+        assert.notEqual(res.status, 0);
+        assert.ok(fs.existsSync(path.join(sourceSkillDir, 'run.mjs')));
+
+        fs.unlinkSync(skillsLink);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('install.mjs: rejects malformed and conflicting options (P2-15)', () => {
+    assert.notEqual(runNode(installScript, ['--project', '--force']).status, 0);
+    assert.notEqual(runNode(installScript, ['--uninstall', '--link', '--global']).status, 0);
+    assert.notEqual(runNode(installScript, ['--global', '--project', '.']).status, 0);
+});
+
+test('run.mjs: happy path, resume, and valid blocked delivery', () => {
+    const tmp = makeTempDir('cw-happy-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Review app.js', 'utf8');
+
+        const mockOk = writeMockScript(tmp, 'mock-ok.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+const rIdx = args.indexOf('resume');
+const tid = rIdx !== -1 ? args[rIdx + 1] : '11111111-2222-4333-8444-555555555555';
+const status = process.env.MOCK_STATUS || 'ready_for_review';
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: tid }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status,
+        summary: 'ok',
+        changed_files: [],
+        tests: [{ check: 'unit', result: 'not_run', evidence: 'mock' }],
+        blocked_questions: status === 'blocked' ? ['Which files?'] : [],
+        remaining: []
+    }));
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockOk });
+        const r1 = runNode(runScript, ['review', taskPath], { cwd: repoDir, env });
+        assert.equal(r1.status, 0, r1.stderr);
+        const j1 = JSON.parse(r1.stdout);
+        assert.equal(j1.integrity_ok, true);
+        assert.equal(j1.schema_ok, true);
+        assert.equal(j1.same_branch, true);
+        assert.equal(j1.same_head, true);
+        assert.equal(j1.thread_match, true);
+        assert.equal(j1.turn_completed_seen, true);
+        assert.equal(j1.drain_timed_out, false);
+        assert.equal(j1.logs_may_be_truncated, false);
+        assert.equal(j1.launcher_kind, 'npm-js');
+        assert.equal(j1.result.status, 'ready_for_review');
+
+        // Resume round 1
+        const r2 = runNode(runScript, ['review', taskPath, j1.id], { cwd: repoDir, env });
+        assert.equal(r2.status, 0, r2.stderr);
+        const j2 = JSON.parse(r2.stdout);
+        assert.equal(j2.integrity_ok, true);
+        assert.equal(j2.previous_run_id, j1.id);
+        assert.equal(j2.thread_id, j1.thread_id);
+        assert.equal(j2.thread_match, true);
+
+        // Blocked status still passes integrity_ok and exits 0
+        const r3 = runNode(runScript, ['write', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockOk, MOCK_STATUS: 'blocked' })
+        });
+        assert.equal(r3.status, 0, r3.stderr);
+        const j3 = JSON.parse(r3.stdout);
+        assert.equal(j3.integrity_ok, true);
+        assert.equal(j3.result.status, 'blocked');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: non-zero exit + trailing JSONL without newline + split UTF-8 + schema_error isolation', () => {
+    const tmp = makeTempDir('cw-fail-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Test failure', 'utf8');
+
+        const mockFail = writeMockScript(tmp, 'mock-fail.mjs', `
+const tid = '22222222-3333-4444-8555-666666666666';
+const msg = Buffer.from(JSON.stringify({ type: 'note', text: '中文测试分段' }) + '\\n', 'utf8');
+process.stdin.resume();
+process.stdin.on('end', () => {
+    // Split multi-byte UTF-8 sequence intentionally across chunks
+    process.stdout.write(msg.subarray(0, 29));
+    process.stdout.write(msg.subarray(29));
+    // Trailing JSONL line without newline
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: tid }));
+    process.stderr.write('simulated error\\n');
+    process.exit(2);
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockFail });
+        const r = runNode(runScript, ['review', taskPath], { cwd: repoDir, env });
+        assert.equal(r.status, 2);
+        const j = JSON.parse(r.stdout);
+        assert.equal(j.wrapper_error, undefined);
+        assert.equal(j.schema_ok, false);
+        assert.equal(j.schema_error, 'result.json not written');
+        assert.equal(j.integrity_ok, false);
+        assert.equal(j.thread_id, '22222222-3333-4444-8555-666666666666');
+        assert.equal(j.thread_match, true);
+        assert.equal(j.jsonl_parse_errors, 0);
+
+        const runHome = runNode(runScript, ['dir'], { cwd: repoDir, env }).stdout.trim();
+        assert.ok(!fs.existsSync(path.join(runHome, 'active.lock')));
+
+        // Resume of failed run must be blocked unless --allow-failed-resume is set
+        const rDeny = runNode(runScript, ['review', taskPath, j.id], { cwd: repoDir, env });
+        assert.notEqual(rDeny.status, 0);
+        const rAllow = runNode(runScript, ['--allow-failed-resume', 'review', taskPath, j.id], { cwd: repoDir, env });
+        assert.equal(rAllow.status, 2); // mockFail still exits 2, proving preflight allowed resume
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: integrity_ok=false forces non-zero exit when Codex exits 0 with missing result or HEAD change (P1-08, P1-10)', () => {
+    const tmp = makeTempDir('cw-integ-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Check integrity', 'utf8');
+
+        // Subtest A: exit 0 without result.json -> wrapper exits 1
+        const mockNoResult = writeMockScript(tmp, 'mock-no-result.mjs', `
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '33333333-4444-4555-8666-777777777777' }) + '\\n');
+    process.exit(0);
+});
+`);
+        const rA = runNode(runScript, ['review', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockNoResult })
+        });
+        assert.equal(rA.status, 1);
+        const jA = JSON.parse(rA.stdout);
+        assert.equal(jA.exit_code, 0);
+        assert.equal(jA.schema_ok, false);
+        assert.equal(jA.integrity_ok, false);
+
+        // Subtest B: same branch but HEAD moved via commit -> same_head=false, integrity_ok=false, exit 1
+        const mockCommit = writeMockScript(tmp, 'mock-commit.mjs', `
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    fs.writeFileSync('sneaky.txt', 'oops\\n');
+    execFileSync('git', ['add', 'sneaky.txt']);
+    execFileSync('git', ['commit', '-m', 'unauthorized commit']);
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '44444444-5555-4666-8777-888888888888' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review', summary: 'done', changed_files: ['sneaky.txt'],
+        tests: [], blocked_questions: [], remaining: []
+    }));
+});
+`);
+        const rB = runNode(runScript, ['write', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockCommit })
+        });
+        assert.equal(rB.status, 1);
+        const jB = JSON.parse(rB.stdout);
+        assert.equal(jB.same_branch, true);
+        assert.equal(jB.same_head, false);
+        assert.equal(jB.integrity_ok, false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: duplicate --worker invocation blocked by worker.claim without breaking active.lock (P0-02)', async () => {
+    const tmp = makeTempDir('cw-claim-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Slow task', 'utf8');
+
+        const spawnCountFile = path.join(tmp, 'spawns.txt');
+        const mockSlow = writeMockScript(tmp, 'mock-slow.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+fs.appendFileSync(${JSON.stringify(spawnCountFile)}, '1\\n');
+process.stdin.resume();
+process.stdin.on('end', () => {
+    setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '55555555-6666-4777-8888-999999999999' }) + '\\n');
+        fs.writeFileSync(outFile, JSON.stringify({
+            status: 'ready_for_review', summary: 'slow ok', changed_files: [],
+            tests: [], blocked_questions: [], remaining: []
+        }));
+    }, 600);
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockSlow });
+        const det = runNode(runScript, ['--detach', 'review', taskPath], { cwd: repoDir, env });
+        assert.equal(det.status, 0, det.stderr);
+        const receipt = JSON.parse(det.stdout);
+        const runHome = path.dirname(receipt.dir);
+        const lockPath = path.join(runHome, 'active.lock');
+
+        // Give worker 1 a moment to claim and spawn
+        await new Promise(r => setTimeout(r, 150));
+
+        // Attempt duplicate --worker invocation with same run id
+        const dup = runNode(runScript, ['--worker', receipt.id], { cwd: repoDir, env });
+        assert.notEqual(dup.status, 0);
+        // Active lock MUST still exist while worker 1 is running
+        assert.ok(fs.existsSync(lockPath));
+
+        // Wait for worker 1 to finish
+        const exitFile = path.join(receipt.dir, 'exit.json');
+        for (let i = 0; i < 40; i++) {
+            if (fs.existsSync(exitFile)) break;
+            await new Promise(r => setTimeout(r, 100));
+        }
+        assert.ok(fs.existsSync(exitFile));
+        const exitData = JSON.parse(fs.readFileSync(exitFile, 'utf8'));
+        assert.equal(exitData.integrity_ok, true);
+        assert.ok(!fs.existsSync(lockPath));
+
+        // Verify mockSlow was spawned strictly once
+        const spawns = fs.readFileSync(spawnCountFile, 'utf8').trim().split(/\r?\n/);
+        assert.equal(spawns.length, 1);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: grandchild holding inherited stdio triggers bounded drain and sets drain_timed_out (P1-05)', () => {
+    const tmp = makeTempDir('cw-drain-');
+    let orphanPid = null;
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        const pidFile = path.join(tmp, 'orphan.pid');
+        fs.writeFileSync(taskPath, 'Grandchild pipe test', 'utf8');
+
+        const mockGrandchild = writeMockScript(tmp, 'mock-grandchild.mjs', `
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {
+        detached: true,
+        windowsHide: true,
+        stdio: ['ignore', process.stdout, process.stderr]
+    });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+    sleeper.unref();
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '66666666-7777-4888-8999-aaaaaaaaaaaa' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review', summary: 'done with grandchild', changed_files: [],
+        tests: [], blocked_questions: [], remaining: []
+    }));
+    process.exit(0);
+});
+`);
+
+        const start = Date.now();
+        const r = runNode(runScript, ['review', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockGrandchild })
+        });
+        const elapsed = Date.now() - start;
+        if (fs.existsSync(pidFile)) orphanPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+
+        assert.equal(r.status, 0, r.stderr);
+        assert.ok(elapsed < 6000, `Expected bounded return (<6s), took ${elapsed}ms`);
+        const j = JSON.parse(r.stdout);
+        assert.equal(j.integrity_ok, true);
+        assert.equal(j.drain_timed_out, true);
+        assert.equal(j.logs_may_be_truncated, true);
+        assert.equal(j.turn_completed_seen, true);
+    } finally {
+        if (orphanPid) {
+            try { process.kill(orphanPid); } catch { /* already exited */ }
+        }
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: rejects Git worktree, state dir inside repo, and GIT_DIR env override (P1-12)', () => {
+    const tmp = makeTempDir('cw-guard-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Guard test', 'utf8');
+
+        // 1. State dir inside repo rejected
+        const insideEnv = stateEnv(path.join(repoDir, '.state'));
+        assert.notEqual(runNode(runScript, ['dir'], { cwd: repoDir, env: insideEnv }).status, 0);
+
+        // 2. Relative state dir rejected
+        const relEnv = stateEnv('.relative-state');
+        assert.notEqual(runNode(runScript, ['dir'], { cwd: repoDir, env: relEnv }).status, 0);
+
+        // 3. GIT_DIR override rejected
+        const gitDirEnv = { ...stateEnv(stateDir), GIT_DIR: path.join(repoDir, '.git') };
+        assert.notEqual(runNode(runScript, ['review', taskPath], { cwd: repoDir, env: gitDirEnv }).status, 0);
+
+        // 4. Git worktree rejected
+        const wtDir = path.join(tmp, 'wt');
+        execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir, 'HEAD'], { cwd: repoDir, windowsHide: true });
+        assert.notEqual(runNode(runScript, ['review', taskPath], { cwd: wtDir, env: stateEnv(stateDir) }).status, 0);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: concurrent normal runs strictly enforce active.lock', async () => {
+    const tmp = makeTempDir('cw-conc-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Concurrent test', 'utf8');
+
+        const mockDelay = writeMockScript(tmp, 'mock-delay.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+process.stdin.resume();
+process.stdin.on('end', () => {
+    setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '77777777-8888-4999-8aaa-bbbbbbbbbbbb' }) + '\\n');
+        fs.writeFileSync(outFile, JSON.stringify({
+            status: 'ready_for_review', summary: 'ok', changed_files: [],
+            tests: [], blocked_questions: [], remaining: []
+        }));
+    }, 500);
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockDelay });
+        const runAsync = () => new Promise(resolve => {
+            const p = spawn(process.execPath, [runScript, 'review', taskPath], {
+                cwd: repoDir, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+            });
+            let out = '';
+            p.stdout.on('data', d => { out += d; });
+            p.on('close', code => resolve({ code, out }));
+        });
+
+        const [a, b] = await Promise.all([runAsync(), runAsync()]);
+        const codes = [a.code, b.code].sort((x, y) => x - y);
+        assert.equal(codes[0], 0, 'One concurrent run must succeed');
+        assert.notEqual(codes[1], 0, 'Second concurrent run must fail on active.lock');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
