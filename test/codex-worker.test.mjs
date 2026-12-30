@@ -801,3 +801,196 @@ process.stdin.on('end', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('monitor.mjs: served inline <script> has valid JavaScript syntax (prevents template escaping bugs)', async () => {
+    const http = await import('node:http');
+    const { createMonitorServer } = await import('../scripts/monitor.mjs');
+    const tmp = makeTempDir('cw-mon-syn-');
+    let server = null;
+    try {
+        const monitor = createMonitorServer({ runsRoot: tmp, allowedKey: null, port: 0 });
+        server = monitor.server;
+        const { port } = await monitor.listen();
+        const html = await new Promise((resolve, reject) => {
+            http.get(`http://127.0.0.1:${port}/`, res => {
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', c => { body += c; });
+                res.on('end', () => resolve(body));
+            }).on('error', reject);
+        });
+        const m = /<script>([\s\S]*?)<\/script>/.exec(html);
+        assert.ok(m && m[1], 'Expected inline <script> block in HTML_PAGE');
+        // Throws SyntaxError if any unescaped newline/quote broke the inline script
+        new Function(m[1]);
+    } finally {
+        if (server) await new Promise(r => server.close(r));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: model/reasoning/profile/codex-home pass-through and quota handoff workflow', () => {
+    const tmp = makeTempDir('cw-handoff-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const acct2Home = path.join(tmp, 'codex-acct2');
+        fs.mkdirSync(acct2Home, { recursive: true });
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, '允许修改的文件：app.js\n目标：导出 value=2 和 helper() 函数。', 'utf8');
+
+        // Account A partially modifies app.js then hits simulated quota exhaustion
+        const mockQuotaHit = writeMockScript(tmp, 'mock-quota.mjs', `
+import fs from 'node:fs';
+process.stdin.resume();
+process.stdin.on('end', () => {
+    fs.writeFileSync('app.js', 'export const value = 2;\\n// TODO: helper\\n');
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'bbbbbbbb-1111-4222-8333-444444444444' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Updated value=2 in app.js, about to add helper()' } }) + '\\n');
+    process.stderr.write('429 usage limit exceeded: quota exhausted\\n');
+    process.exit(1);
+});
+`);
+
+        const r1 = runNode(runScript, ['write', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockQuotaHit })
+        });
+        assert.equal(r1.status, 1);
+        const j1 = JSON.parse(r1.stdout);
+        assert.equal(j1.integrity_ok, false);
+
+        // Generate handoff task file outside repo
+        const handoffPath = path.join(tmp, 'handoff.md');
+        const hRes = runNode(runScript, ['handoff', j1.id, handoffPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir)
+        });
+        assert.equal(hRes.status, 0, hRes.stderr);
+        const hMeta = JSON.parse(hRes.stdout);
+        assert.equal(hMeta.ok, true);
+        assert.equal(hMeta.handoff_from, j1.id);
+        const handoffMd = fs.readFileSync(handoffPath, 'utf8');
+        assert.ok(handoffMd.includes('允许修改的文件：app.js'));
+        assert.ok(handoffMd.includes('Updated value=2 in app.js'));
+        assert.ok(handoffMd.includes(' M app.js'));
+        assert.ok(handoffMd.includes('+export const value = 2;'));
+
+        // Reject --codex-home inside repo
+        const badHome = runNode(runScript, ['--codex-home', path.join(repoDir, '.codex-home'), 'review', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockQuotaHit })
+        });
+        assert.notEqual(badHome.status, 0);
+
+        // Account B continues via --handoff-from + --codex-home + --model + --reasoning + --profile
+        const mockAcctB = writeMockScript(tmp, 'mock-acct-b.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+const captured = {
+    args,
+    codex_home: process.env.CODEX_HOME
+};
+fs.writeFileSync(${JSON.stringify(path.join(tmp, 'acct-b-env.json'))}, JSON.stringify(captured));
+process.stdin.resume();
+process.stdin.on('end', () => {
+    fs.writeFileSync('app.js', 'export const value = 2;\\nexport const helper = () => 42;\\n');
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'cccccccc-1111-4222-8333-555555555555' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review',
+        summary: 'Completed helper() on Account B',
+        changed_files: ['app.js'],
+        tests: [{ check: 'smoke', result: 'passed', evidence: 'ok' }],
+        blocked_questions: [],
+        remaining: []
+    }));
+});
+`);
+
+        const r2 = runNode(runScript, [
+            '--model', 'o3',
+            '--reasoning', 'high',
+            '--profile', 'deep',
+            '--codex-home', acct2Home,
+            '--handoff-from', j1.id,
+            'write', handoffPath
+        ], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mockAcctB })
+        });
+        assert.equal(r2.status, 0, r2.stderr);
+        const j2 = JSON.parse(r2.stdout);
+        assert.equal(j2.integrity_ok, true);
+        assert.equal(j2.handoff_from_run_id, j1.id);
+        assert.equal(j2.model, 'o3');
+        assert.equal(j2.reasoning, 'high');
+        assert.equal(j2.profile, 'deep');
+        assert.equal(j2.codex_home_custom, true);
+
+        const cap = JSON.parse(fs.readFileSync(path.join(tmp, 'acct-b-env.json'), 'utf8'));
+        assert.equal(cap.codex_home, acct2Home);
+        assert.ok(cap.args.includes('-m') && cap.args.includes('o3'));
+        assert.ok(cap.args.includes('model_reasoning_effort="high"'));
+        assert.ok(cap.args.includes('-p') && cap.args.includes('deep'));
+        assert.ok(!cap.args.includes('resume'), 'Handoff must start a fresh thread without resume');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('run.mjs: --tier and --account resolve from local config (~/.codex-worker.json)', () => {
+    const tmp = makeTempDir('cw-tier-');
+    try {
+        const repoDir = initTempGitRepo(tmp);
+        const stateDir = path.join(tmp, 'state');
+        const acctBackup = path.join(tmp, 'codex-backup');
+        fs.mkdirSync(acctBackup, { recursive: true });
+        const cfgFile = path.join(tmp, 'worker-config.json');
+        fs.writeFileSync(cfgFile, JSON.stringify({
+            tiers: {
+                fast: { model: 'light-model', reasoning: 'low' },
+                deep: { model: 'heavy-model', reasoning: 'high' }
+            },
+            accounts: {
+                backup: acctBackup
+            }
+        }));
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Simple task', 'utf8');
+
+        const capFile = path.join(tmp, 'cap.json');
+        const mock = writeMockScript(tmp, 'mock-tier.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+fs.writeFileSync(${JSON.stringify(capFile)}, JSON.stringify({ args, codex_home: process.env.CODEX_HOME }));
+process.stdin.resume();
+process.stdin.on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'dddddddd-1111-4222-8333-666666666666' }) + '\\n');
+    fs.writeFileSync(outFile, JSON.stringify({
+        status: 'ready_for_review', summary: 'tier ok', changed_files: [],
+        tests: [], blocked_questions: [], remaining: []
+    }));
+});
+`);
+
+        const r = runNode(runScript, ['--tier', 'fast', '--account', 'backup', 'review', taskPath], {
+            cwd: repoDir,
+            env: stateEnv(stateDir, { CODEX_WORKER_BIN: mock, CODEX_WORKER_CONFIG: cfgFile })
+        });
+        assert.equal(r.status, 0, r.stderr);
+        const j = JSON.parse(r.stdout);
+        assert.equal(j.tier, 'fast');
+        assert.equal(j.account, 'backup');
+        assert.equal(j.model, 'light-model');
+        assert.equal(j.reasoning, 'low');
+        const cap = JSON.parse(fs.readFileSync(capFile, 'utf8'));
+        assert.equal(cap.codex_home, acctBackup);
+        assert.ok(cap.args.includes('-m') && cap.args.includes('light-model'));
+        assert.ok(cap.args.includes('model_reasoning_effort="low"'));
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

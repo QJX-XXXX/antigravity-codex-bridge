@@ -98,6 +98,33 @@ if ((Test-Path -LiteralPath $done) -and -not (Test-Path -LiteralPath $lockFile))
 codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw).Trim()
 ```
 
+### 5. 模型路由与额度耗尽换号无缝续接
+
+- **按任务指定模型 / 推理强度**（默认遵循用户 `~/.codex/config.toml`，不强制覆盖）：
+  ```powershell
+  node $run --model o3 --reasoning high review $task
+  node $run --profile fast write $task
+  ```
+- **额度耗尽换号续接（不丢半成品、不报跨号线程错误）**：
+  1. 切换账号：在终端运行 `codex logout` 后 `codex login`；或者为不同账号准备独立的 `CODEX_HOME` 目录（首次用 `$env:CODEX_HOME="D:\codex-acct2"; codex login` 登录），派单时直接加 `--codex-home D:\codex-acct2`（或环境变量 `CODEX_WORKER_HOME`）一秒切号。
+  2. 生成交接任务书并由新号开启新线程续跑（`monitor.mjs` 看板会自动把前后两段串联成同一对话流）：
+     ```powershell
+     $handoff = Join-Path $env:TEMP ("codex-handoff-" + [guid]::NewGuid() + ".md")
+     node $run handoff $stoppedRunId $handoff
+     node $run --handoff-from $stoppedRunId write $handoff
+     # 若使用独立多账号目录：
+     node $run --codex-home D:\codex-acct2 --handoff-from $stoppedRunId write $handoff
+     ```
+
+- **实时 `stderr` 进度**：前台模式默认开启 `--progress=auto`（可用 `--progress=off` 关闭，`--detach` 默认关闭），在 `stderr` 实时输出 `[codex]` / `[cmd exit=...]` 精简摘要并脱敏常见令牌，不污染 `stdout` JSON。
+- **单轮 Markdown 实录**：每轮自动在运行目录生成 `transcript.md`（路径记录在返回 JSON 的 `transcript_path` 中；写入失败仅记入 `presentation_warning`，不影响 `integrity_ok`）。
+- **本地实时 Web 看板**：在仓库目录运行 `node scripts/monitor.mjs --open`（或 `--all-projects --open`），即可在浏览器实时查看多轮串联的双 Agent 对话流。
+- **终端交互回看**：非交互式 `codex exec` 会话默认不会列在 Codex 桌面客户端侧边栏，可随时用 `thread_id.txt` 原生接管：
+
+```powershell
+codex resume (Get-Content -LiteralPath (Join-Path $res.dir 'thread_id.txt') -Raw).Trim()
+```
+
 ## 三种执行模式
 
 | 模式 | Codex 参数 | 适用场景 |

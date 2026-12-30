@@ -53,6 +53,13 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
 - **过程透明约定**：Antigravity 派单前应向用户简要说明本轮交给 Codex 的目标与可写文件范围；收单后在汇报中附带可点击的 `transcript_path`（`transcript.md`）链接，方便用户随时审阅完整来回。
 - **手动后台模式**：仅在人工终端操作需要立即返回时追加 `--detach`，脚本立即输出 `{ id, dir, runner_pid, detached: true }`。
 - **失败任务续接**：默认仅允许续接 `integrity_ok === true` 的上一轮记录；确需从异常中断的线程恢复时，主控须先核查日志并显式传入 `--allow-failed-resume`。
+- **任务分级自动路由（`--tier`）与子代理策略**：
+  - Antigravity 应根据任务复杂度自动选择 `--tier`（由本机 `~/.codex-worker.json` 或默认档位映射，绝不修改用户全局 `config.toml`）：
+    - `--tier fast`：单文件小修补、简单定位/查询、局部轻度评审 → 自动走轻量模型/低推理（`low`），省额度提速；
+    - `--tier balanced`（默认）：常规功能开发、多文件重构、标准测试与审阅 → 沿用默认模型与中等推理（`medium`）；
+    - `--tier deep`：复杂架构设计、跨模块疑难 Bug、安全/并发深度评审 → 高推理（`high`）。
+  - 也可按用户明确要求传 `--model` / `--reasoning` / `--profile` 覆盖档位。
+  - **子代理沿用 Codex 原生配置**：不额外叠加第二套多 Agent 编排器；只读评审允许 Codex 原生子代理并行探索，写模式须保持单目录、禁用 worktree 并严格遵守可写路径白名单。
 - **权限模式**：默认只用 `review`（`read-only`）或 `write`（`workspace-write`）。仅在用户明确授权自动审批时才可使用 `write-auto`（`--approve-for-me`），严禁默认扩大权限或改写用户全局配置。
 - **等待期禁令**：Codex 运行期间，主控可做只读分析，但严禁写入目标项目文件、切分支、操作 Unity MCP 或重复派发任务。若进程意外中断留下 `active.lock`，按同目录 `README.md` 排查后再由用户确认清理，严禁私自删锁。
 
@@ -65,7 +72,13 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
    - 仅当 `integrity_ok === true`（即 `exit_code === 0`、`signal === null`、无 `wrapper_error`/`stdin_error`/`git_error`/`log_error`/`stream_error`/`write_ownership_uncertain`，且 `same_branch`、`same_head`、`thread_match`、`schema_ok` 全为 `true`）时，才允许进入正常三态交付验收。
    - 任意完整性条件不通过时，必须检查 `dir` 下的 `stderr.log`、`events.jsonl`、`before.txt` 与 `after.txt`（若存在 `result.json` 仅作诊断参考，不得作正常交付判定），向用户说明不确定性；保留半成品，不自动重试也不自动回滚。
    - 若 `logs_may_be_truncated === true` 或 `drain_timed_out === true`，须提示用户日志可能在孙进程占用管道期间被有界截断，并结合 `result.json` 与真实 Git 状态复核。
-3. **额度耗尽兜底边界**：仅当日志证据确凿表明 Codex 额度已耗尽，且剩余未完成工作明确属于前端实现时，Antigravity 才可在核查已有改动后接手剩余前端编码；其他场景一律记录进度并向用户汇报等待指示。
+3. **额度耗尽、换号无缝续接与兜底边界**：
+   - 若日志证据表明当前 Codex 账号额度耗尽（例如 429 / usage limit / quota exhausted），立即暂停并**保留工作区全部半成品改动，严禁自动回滚**。
+   - **优先支持换号无缝续接**（切勿跨账号强行 `resume` 原线程，因为不同账号间线程可能受 `account_scoped` 限制报错）：
+     1. 提示用户切换账号：原地执行 `codex logout` 后 `codex login`，或直接切换到已登录另一账号的独立目录（传入 `--codex-home <DIR>` 或设置 `CODEX_WORKER_HOME`）；
+     2. 由主控执行 `node "<skill-dir>/run.mjs" handoff <STOPPED_RUN_UUID> "<HANDOFF_TASK_MD>"`，自动生成包含**原任务书白名单与禁令 + 上一号已完成进度轨迹 + 当前工作区真实 `git status`/`git diff` 半成品**的交接任务书；
+     3. 用新账号执行 `node "<skill-dir>/run.mjs" write "<HANDOFF_TASK_MD>" --handoff-from <STOPPED_RUN_UUID>` 开启全新线程无缝继续（`monitor.mjs` 看板会自动将新旧两段串联为同一条连续对话流）。
+   - **不换号时的兜底边界**：仅当用户暂不换号、日志证据确凿表明额度耗尽、且剩余未完成工作明确属于前端实现时，Antigravity 才可在核查已有改动后接手剩余前端编码；其他场景一律记录进度并向用户汇报等待指示。
 4. **第二阶段：三态语义一致性检查**（`integrity_ok === true` 后读取 `result` / `result.json`）
    - `blocked`：必须包含非空且具体的 `blocked_questions`；若问题列表为空则不予接受。主控（或询问用户）决策后，另写答复任务文件并携带上一轮 `id` 续接原线程。
    - `incomplete`：必须说明 `remaining` 与失败/未运行测试证据，分析原因后再决定是否续接返工。

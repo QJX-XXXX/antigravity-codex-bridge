@@ -15,12 +15,20 @@ const root = fs.realpathSync('.');
 const win = process.platform === 'win32';
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const VALID_MODES = new Set(['review', 'write', 'write-auto']);
+const VALID_REASONING = new Set(['low', 'medium', 'high', 'xhigh']);
+const VALID_TIERS = new Set(['fast', 'balanced', 'deep']);
+const DEFAULT_TIERS = {
+    fast: { reasoning: 'low' },
+    balanced: { reasoning: 'medium' },
+    deep: { reasoning: 'high' }
+};
 const GIT_TIMEOUT_MS = 30_000;
 const DRAIN_TIMEOUT_MS = 1_000;
 const MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024;
 const MAX_PROGRESS_CHARS = 240;
 const MAX_TRANSCRIPT_BYTES = 512 * 1024;
 const MAX_TRANSCRIPT_EVENTS = 300;
+const MAX_HANDOFF_DIFF_CHARS = 32 * 1024;
 const VALID_PROGRESS = new Set(['auto', 'on', 'off']);
 
 let stderrBroken = false;
@@ -71,8 +79,12 @@ function buildTranscriptMarkdown({ cfg, out, taskText, traceEvents, result }) {
         `- **运行 ID**：\`${out.id}\``,
         `- **线程 ID**：${out.thread_id ? `\`${out.thread_id}\`` : '（未建立）'}`,
         `- **上一轮 ID**：${out.previous_run_id ? `\`${out.previous_run_id}\`` : '（首轮）'}`,
+        ...(out.handoff_from_run_id ? [`- **换号交接来源**：\`${out.handoff_from_run_id}\``] : []),
         `- **项目路径**：\`${out.root}\``,
         `- **分支 / 模式 / 启动器**：\`${out.branch}\` / \`${out.mode}\` / \`${out.launcher_kind}\``,
+        ...(out.model || out.reasoning || out.profile
+            ? [`- **模型配置**：\`model=${out.model || 'default'}\` / \`reasoning=${out.reasoning || 'default'}\` / \`profile=${out.profile || 'default'}\``]
+            : []),
         `- **时间**：\`${out.started_at || ''}\` → \`${out.finished_at || ''}\``,
         `- **执行完整性**：\`integrity_ok=${out.integrity_ok}\`（\`exit_code=${out.exit_code}\`，\`same_branch=${out.same_branch}\`，\`same_head=${out.same_head}\`，\`schema_ok=${out.schema_ok}\`）`,
         `- **交付状态**：${result?.status ? `\`${result.status}\`` : '（无有效交付）'}`,
@@ -308,30 +320,186 @@ function conforms(v, s) {
         s.required.every(k => Object.hasOwn(v, k) && conforms(v[k], s.properties[k]));
 }
 
+function buildHandoffMarkdown(runId) {
+    assert(uuid.test(runId), 'Invalid run UUID for handoff');
+    const file = fileFor(runId);
+    const runDir = file('.');
+    assert(fs.statSync(runDir, { throwIfNoEntry: false })?.isDirectory(), `Run directory not found: ${runId}`);
+
+    const runCfg = fs.existsSync(file('run.json')) ? json(file('run.json')) : null;
+    const exitData = fs.existsSync(file('exit.json')) ? json(file('exit.json')) : null;
+    const resultData = fs.existsSync(file('result.json')) ? json(file('result.json')) : null;
+    const origRoot = exitData?.root || runCfg?.root;
+    assert(origRoot === root, 'Handoff source run does not belong to the current repository');
+
+    const origTask = fs.existsSync(file('task.md')) ? stripControlChars(read(file('task.md'))).trim() : '';
+    const origThreadId = exitData?.thread_id ||
+        (fs.existsSync(file('thread_id.txt')) ? read(file('thread_id.txt')).trim() : null) ||
+        runCfg?.resume || null;
+
+    // Extract recent Codex progress from events.jsonl (bounded)
+    const progressItems = [];
+    if (fs.existsSync(file('events.jsonl'))) {
+        try {
+            const rawBuf = fs.readFileSync(file('events.jsonl'));
+            const text = rawBuf.subarray(0, Math.min(rawBuf.length, 2 * 1024 * 1024)).toString('utf8');
+            for (const line of text.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed) continue;
+                let ev;
+                try { ev = JSON.parse(trimmed); } catch { continue; }
+                if (ev?.type === 'item.completed' && ev.item) {
+                    const it = ev.item;
+                    if (it.type === 'agent_message' && typeof it.text === 'string') {
+                        const clean = safeOneLine(it.text, 500);
+                        if (!(clean.startsWith('{') && clean.includes('"status"'))) {
+                            progressItems.push(`- [Codex] ${clean}`);
+                        }
+                    } else if (it.type === 'command_execution') {
+                        progressItems.push(`- [命令 exit=${it.exit_code ?? '?'}] \`${safeOneLine(String(it.command || ''), 260)}\``);
+                    }
+                }
+            }
+        } catch { /* ignore unreadable events */ }
+    }
+    const recentProgress = progressItems.slice(-30);
+
+    const stderrTail = exitData?.stderr_tail
+        ? safeOneLine(exitData.stderr_tail, 600)
+        : (fs.existsSync(file('stderr.log'))
+            ? safeOneLine(fs.readFileSync(file('stderr.log'), 'utf8').slice(-2048), 600)
+            : '');
+
+    const currentBranch = branch();
+    const currentHead = headRev();
+    const statusText = git('status', '--porcelain=v1', '-uall') || '（工作区干净）';
+    const diffStat = git('diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD', '--') || '（无已跟踪文件改动）';
+    let diffBody = git('diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--');
+    let diffTruncated = false;
+    if (diffBody.length > MAX_HANDOFF_DIFF_CHARS) {
+        diffBody = diffBody.slice(0, MAX_HANDOFF_DIFF_CHARS);
+        diffTruncated = true;
+    }
+
+    const parts = [];
+    parts.push('# 跨账号 / 中断任务无缝交接书（Handoff）');
+    parts.push([
+        `- **交接来源运行 ID**：\`${runId}\``,
+        `- **原线程 ID**：${origThreadId ? `\`${origThreadId}\`` : '（未建立）'}`,
+        `- **原模式 / 退出状态**：\`${exitData?.mode || runCfg?.mode || 'unknown'}\` / \`exit_code=${exitData?.exit_code ?? 'unknown'}\` / \`integrity_ok=${exitData?.integrity_ok ?? 'unknown'}\``,
+        `- **当前分支 / HEAD**：\`${currentBranch}\` / \`${currentHead}\``,
+        ...(stderrTail ? [`- **上一轮中断摘要**：${stderrTail}`] : [])
+    ].join('\n'));
+
+    const taskFence = fenceFor(origTask);
+    parts.push(`## 1. 原始任务目标、可写白名单与禁止事项（必须继续严格遵守）\n\n${taskFence}text\n${origTask}\n${taskFence}`);
+
+    const progressLines = [];
+    if (resultData?.summary) {
+        progressLines.push(`**上一轮已产出摘要**（\`status=${resultData.status}\`）：${safeOneLine(resultData.summary, 800)}`);
+    }
+    if (Array.isArray(resultData?.remaining) && resultData.remaining.length > 0) {
+        progressLines.push('**上一轮记录的剩余项**：\n' + resultData.remaining.map(r => `- ${safeOneLine(r, 400)}`).join('\n'));
+    }
+    if (Array.isArray(resultData?.blocked_questions) && resultData.blocked_questions.length > 0) {
+        progressLines.push('**上一轮遗留问题**：\n' + resultData.blocked_questions.map(q => `- ${safeOneLine(q, 400)}`).join('\n'));
+    }
+    if (recentProgress.length > 0) {
+        progressLines.push('**上一轮最近执行轨迹（最多 30 条）**：\n' + recentProgress.join('\n'));
+    }
+    parts.push(`## 2. 上一账号已完成进度与上下文\n\n${progressLines.length ? progressLines.join('\n\n') : '（上一轮尚未产生公开执行进度）'}`);
+
+    const stFence = fenceFor(statusText);
+    const statFence = fenceFor(diffStat);
+    let wsSection = `## 3. 当前工作区真实半成品状态\n\n### git status\n\n${stFence}text\n${statusText}\n${stFence}\n\n### git diff --stat HEAD\n\n${statFence}text\n${diffStat}\n${statFence}`;
+    if (diffBody.trim()) {
+        const cleanDiff = redactSecrets(stripControlChars(diffBody));
+        const dFence = fenceFor(cleanDiff);
+        wsSection += `\n\n### 当前 Diff 预览${diffTruncated ? '（已截断至 32 KiB，请直接阅读仓库实际文件）' : ''}\n\n${dFence}diff\n${cleanDiff}\n${dFence}`;
+    }
+    parts.push(wsSection);
+
+    parts.push([
+        '## 4. 续接执行要求',
+        '1. 上一账号因额度耗尽或中断已停止，本次由新账号/新线程承接继续完成任务。',
+        '2. **务必先核查工作区中已经存在的半成品改动**，保留其中正确实现，不要盲目重写或回滚已有正确改动。',
+        '3. 严格遵守第 1 节中的可写文件路径白名单与所有禁止事项（禁止 Git 写操作、提交、推送、切分支等）。',
+        '4. 补全剩余改动后运行任务指定的验收检查，并严格按输出 JSON Schema 返回结果（`changed_files` 列出本轮你实际修改的文件，并在 `summary` 中说明哪些是承接已有改动、哪些是本轮新增改动）。'
+    ].join('\n'));
+
+    return parts.join('\n\n') + '\n';
+}
+
+function loadLocalWorkerConfig() {
+    const cfgPath = process.env.CODEX_WORKER_CONFIG || path.join(os.homedir(), '.codex-worker.json');
+    if (!path.isAbsolute(cfgPath)) return {};
+    if (isInsideOrEqual(root, resolveNearestRealpath(cfgPath))) return {};
+    if (!fs.statSync(cfgPath, { throwIfNoEntry: false })?.isFile()) return {};
+    try {
+        const parsed = json(cfgPath);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
 function parseArgs(argv) {
     if (argv[0] === 'dir' && argv.length === 1) return { kind: 'dir' };
     if (argv[0] === '--worker' && argv.length === 2) return { kind: 'worker', id: argv[1] };
+    if (argv[0] === 'handoff' && (argv.length === 2 || argv.length === 3)) {
+        return { kind: 'handoff', runId: argv[1], outFile: argv[2] || null };
+    }
     let detach = false;
     let allowFailedResume = false;
     let progress = 'auto';
+    let tier = null;
+    let account = null;
+    let model = null;
+    let reasoning = null;
+    let profile = null;
+    let codexHome = process.env.CODEX_WORKER_HOME || null;
+    let handoffFrom = null;
     let optionsEnded = false;
     const positional = [];
-    for (let i = 0; i < argv.length; i++) {
-        const arg = argv[i];
+    const readOptVal = (arg, name, idxRef) => {
+        if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
+        const next = argv[++idxRef.i];
+        assert(next && !next.startsWith('-'), `${name} requires a value`);
+        return next;
+    };
+    const idxRef = { i: 0 };
+    for (; idxRef.i < argv.length; idxRef.i++) {
+        const arg = argv[idxRef.i];
         if (!optionsEnded && arg === '--') {
             optionsEnded = true;
         } else if (!optionsEnded && arg === '--detach') {
             detach = true;
         } else if (!optionsEnded && arg === '--allow-failed-resume') {
             allowFailedResume = true;
-        } else if (!optionsEnded && arg.startsWith('--progress=')) {
-            const val = arg.slice('--progress='.length);
+        } else if (!optionsEnded && (arg === '--progress' || arg.startsWith('--progress='))) {
+            const val = readOptVal(arg, '--progress', idxRef);
             assert(VALID_PROGRESS.has(val), `Invalid --progress value: ${val} (expected auto|on|off)`);
             progress = val;
-        } else if (!optionsEnded && arg === '--progress') {
-            const val = argv[++i];
-            assert(VALID_PROGRESS.has(val), `Invalid --progress value: ${val} (expected auto|on|off)`);
-            progress = val;
+        } else if (!optionsEnded && (arg === '--tier' || arg.startsWith('--tier='))) {
+            tier = readOptVal(arg, '--tier', idxRef);
+            assert(VALID_TIERS.has(tier), `Invalid --tier value: ${tier} (expected fast|balanced|deep)`);
+        } else if (!optionsEnded && (arg === '--account' || arg.startsWith('--account='))) {
+            account = readOptVal(arg, '--account', idxRef);
+            assert(account && !/[\s\0]/.test(account), `Invalid --account name: ${account}`);
+        } else if (!optionsEnded && (arg === '--model' || arg.startsWith('--model='))) {
+            model = readOptVal(arg, '--model', idxRef);
+            assert(model && !/[\s\0]/.test(model), `Invalid --model value: ${model}`);
+        } else if (!optionsEnded && (arg === '--reasoning' || arg.startsWith('--reasoning='))) {
+            reasoning = readOptVal(arg, '--reasoning', idxRef);
+            assert(VALID_REASONING.has(reasoning), `Invalid --reasoning value: ${reasoning} (expected low|medium|high|xhigh)`);
+        } else if (!optionsEnded && (arg === '--profile' || arg.startsWith('--profile='))) {
+            profile = readOptVal(arg, '--profile', idxRef);
+            assert(profile && !/[\s\0]/.test(profile), `Invalid --profile value: ${profile}`);
+        } else if (!optionsEnded && (arg === '--codex-home' || arg.startsWith('--codex-home='))) {
+            codexHome = readOptVal(arg, '--codex-home', idxRef);
+        } else if (!optionsEnded && (arg === '--handoff-from' || arg.startsWith('--handoff-from='))) {
+            handoffFrom = readOptVal(arg, '--handoff-from', idxRef);
+            assert(uuid.test(handoffFrom), `Invalid --handoff-from UUID: ${handoffFrom}`);
         } else if (!optionsEnded && arg.startsWith('-')) {
             throw new Error(`Unknown option: ${arg}`);
         } else {
@@ -340,8 +508,31 @@ function parseArgs(argv) {
     }
     const [mode, task, previous, ...extra] = positional;
     assert(VALID_MODES.has(mode) && task && !extra.length,
-        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs dir');
-    return { kind: 'run', detach, allowFailedResume, progress, mode, task, previous };
+        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--tier fast|balanced|deep] [--account NAME] [--model M] [--reasoning low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
+    assert(!(handoffFrom && previous !== undefined),
+        '--handoff-from starts a fresh thread and cannot be combined with PREVIOUS_RUN_UUID resume');
+
+    const localCfg = loadLocalWorkerConfig();
+    if (tier) {
+        const tierDef = { ...DEFAULT_TIERS[tier], ...(localCfg.tiers?.[tier] || {}) };
+        if (!model && typeof tierDef.model === 'string' && tierDef.model.trim()) model = tierDef.model.trim();
+        if (!reasoning && typeof tierDef.reasoning === 'string' && VALID_REASONING.has(tierDef.reasoning)) {
+            reasoning = tierDef.reasoning;
+        }
+        if (!profile && typeof tierDef.profile === 'string' && tierDef.profile.trim()) profile = tierDef.profile.trim();
+    }
+    if (account) {
+        const mapped = localCfg.accounts?.[account];
+        assert(typeof mapped === 'string' && mapped.trim(),
+            `Account "${account}" not found in local config (~/.codex-worker.json -> accounts.${account})`);
+        if (!codexHome) codexHome = mapped.trim();
+    }
+    if (codexHome !== null) {
+        assert(path.isAbsolute(codexHome), '--codex-home / CODEX_WORKER_HOME must be an absolute path');
+        assert(!isInsideOrEqual(root, resolveNearestRealpath(codexHome)),
+            `CODEX_HOME must be outside the repository: ${codexHome}`);
+    }
+    return { kind: 'run', detach, allowFailedResume, progress, tier, account, model, reasoning, profile, codexHome, handoffFrom, mode, task, previous };
 }
 
 function writeAllSync(fd, buf) {
@@ -404,10 +595,17 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
         head_after: null,
         mode: cfg.mode,
         launcher_kind: launcherKind,
+        tier: cfg.tier || null,
+        account: cfg.account || null,
+        model: cfg.model || null,
+        reasoning: cfg.reasoning || null,
+        profile: cfg.profile || null,
+        codex_home_custom: Boolean(cfg.codex_home),
         runner_pid: process.pid,
         started_at: cfg.started_at || startedAt,
         finished_at: null,
         previous_run_id: cfg.previous_run_id || null,
+        handoff_from_run_id: cfg.handoff_from_run_id || null,
         resume_thread_id: cfg.resume || null,
         thread_id: null,
         thread_match: false,
@@ -444,15 +642,20 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
 
         const policy = policyForMode(cfg.mode);
         const [exe, ...prefix] = cfg.cli;
+        const modelArgs = [
+            ...(cfg.model ? ['-m', cfg.model] : []),
+            ...(cfg.reasoning ? ['-c', `model_reasoning_effort="${cfg.reasoning}"`] : []),
+            ...(cfg.profile ? ['-p', cfg.profile] : [])
+        ];
         const args = [
-            ...prefix, 'exec', ...policy,
+            ...prefix, 'exec', ...policy, ...modelArgs,
             '--json', '--output-schema', schema, '-o', file('result.json'),
             ...(cfg.resume ? ['resume', cfg.resume] : []),
             '-'
         ];
         taskText = read(file('task.md'));
         const prompt = [
-            '本轮范围以末尾任务为准。只在当前项目工作。禁止 Git 写操作（commit、push、checkout、switch、reset、stash 等）、创建项目副本或 worktree、或派生外部代理；同时严格遵守任务中列出的所有禁止事项。',
+            '本轮范围以末尾任务为准。只在当前项目工作。禁止 Git 写操作（commit、push、checkout、switch、reset、stash 等）、创建项目副本或 worktree、或启动脱离当前沙箱的外部独立 CLI 代理（Codex 原生受控子代理可沿用当前 Codex 配置做只读探索或受控协作，但同样不得创建 worktree、不得做 Git 写操作且严格服从本轮可写白名单与禁止事项）。',
             cfg.mode === 'review'
                 ? '只读评审，禁止修改、创建或删除任何文件。'
                 : '仅可修改或创建任务中明确允许的文件路径；若任务未明确列出可写路径或范围不清，停止并返回 status=blocked。',
@@ -462,7 +665,8 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
 
         eventsFd = fs.openSync(file('events.jsonl'), 'w');
         errorsFd = fs.openSync(file('stderr.log'), 'w');
-        const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const childEnv = cfg.codex_home ? { ...process.env, CODEX_HOME: cfg.codex_home } : process.env;
+        const child = spawn(exe, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv });
 
         let closedResolved = false;
         const closed = new Promise(resolve => {
@@ -742,6 +946,27 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
 const cmd = parseArgs(process.argv.slice(2));
 if (cmd.kind === 'dir') {
     console.log(home);
+} else if (cmd.kind === 'handoff') {
+    assert(!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE,
+        'Unset GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE before running codex-worker');
+    assert(git('rev-parse', '--show-prefix') === '' && fs.statSync('.git', { throwIfNoEntry: false })?.isDirectory(),
+        'Run in the primary Git repository root (Git worktrees are not supported)');
+    const md = buildHandoffMarkdown(cmd.runId);
+    if (cmd.outFile) {
+        const outAbs = path.resolve(cmd.outFile);
+        assert(!isInsideOrEqual(root, resolveNearestRealpath(outAbs)),
+            `Handoff output file must be outside the repository: ${outAbs}`);
+        fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+        fs.writeFileSync(outAbs, md, 'utf8');
+        console.log(JSON.stringify({
+            ok: true,
+            handoff_from: cmd.runId,
+            output_file: outAbs,
+            bytes: Buffer.byteLength(md, 'utf8')
+        }, null, 2));
+    } else {
+        process.stdout.write(md);
+    }
 } else {
     assert(!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE,
         'Unset GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE before running codex-worker');
@@ -770,8 +995,25 @@ if (cmd.kind === 'dir') {
             mode: cmd.mode,
             cli: resolvedCli.argv,
             launcher_kind: resolvedCli.launcher_kind,
+            ...(cmd.tier ? { tier: cmd.tier } : {}),
+            ...(cmd.account ? { account: cmd.account } : {}),
+            ...(cmd.model ? { model: cmd.model } : {}),
+            ...(cmd.reasoning ? { reasoning: cmd.reasoning } : {}),
+            ...(cmd.profile ? { profile: cmd.profile } : {}),
+            ...(cmd.codexHome ? { codex_home: cmd.codexHome } : {}),
             started_at: new Date().toISOString()
         };
+
+        if (cmd.handoffFrom) {
+            const srcDir = path.join(home, cmd.handoffFrom);
+            assert(fs.statSync(srcDir, { throwIfNoEntry: false })?.isDirectory(),
+                `Handoff source run not found: ${cmd.handoffFrom}`);
+            const srcMeta = fs.existsSync(path.join(srcDir, 'exit.json'))
+                ? json(path.join(srcDir, 'exit.json'))
+                : json(path.join(srcDir, 'run.json'));
+            assert(srcMeta.root === root, 'Handoff source run does not belong to the current repository');
+            config.handoff_from_run_id = cmd.handoffFrom;
+        }
 
         if (cmd.previous !== undefined) {
             assert(uuid.test(cmd.previous), 'Invalid previous run UUID');

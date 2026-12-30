@@ -301,8 +301,12 @@ function scanProjects(runsRoot, allowedKey) {
                 mode: exitData?.mode || runCfg?.mode || 'unknown',
                 branch: exitData?.branch || runCfg?.branch || null,
                 launcher_kind: exitData?.launcher_kind || runCfg?.launcher_kind || null,
+                model: exitData?.model || runCfg?.model || null,
+                reasoning: exitData?.reasoning || runCfg?.reasoning || null,
+                profile: exitData?.profile || runCfg?.profile || null,
                 thread_id: threadId,
                 previous_run_id: exitData?.previous_run_id || runCfg?.previous_run_id || null,
+                handoff_from_run_id: exitData?.handoff_from_run_id || runCfg?.handoff_from_run_id || null,
                 state,
                 delivery_status: resultData?.status || null,
                 integrity_ok: typeof exitData?.integrity_ok === 'boolean' ? exitData.integrity_ok : null,
@@ -387,8 +391,12 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
         branch: exitData?.branch || runCfg?.branch || null,
         mode: exitData?.mode || runCfg?.mode || 'unknown',
         launcher_kind: exitData?.launcher_kind || runCfg?.launcher_kind || null,
+        model: exitData?.model || runCfg?.model || null,
+        reasoning: exitData?.reasoning || runCfg?.reasoning || null,
+        profile: exitData?.profile || runCfg?.profile || null,
         thread_id: threadId,
         previous_run_id: exitData?.previous_run_id || runCfg?.previous_run_id || null,
+        handoff_from_run_id: exitData?.handoff_from_run_id || runCfg?.handoff_from_run_id || null,
         state,
         started_at: exitData?.started_at || runCfg?.started_at || claimData?.claimed_at || null,
         finished_at: exitData?.finished_at || null,
@@ -427,7 +435,7 @@ function readRunDetail(runsRoot, allowedKey, projectKey, runId) {
     };
 }
 
-const HTML_PAGE = `<!doctype html>
+const HTML_PAGE = String.raw`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -590,7 +598,12 @@ const HTML_PAGE = `<!doctype html>
 <script>
 (() => {
   const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-  const token = hash.get('token') || '';
+  let token = hash.get('token') || '';
+  if (token) {
+    try { sessionStorage.setItem('codex_monitor_token', token); } catch {}
+  } else {
+    try { token = sessionStorage.getItem('codex_monitor_token') || ''; } catch {}
+  }
   if (window.location.hash) {
     history.replaceState(null, '', window.location.pathname + window.location.search);
   }
@@ -647,19 +660,55 @@ const HTML_PAGE = `<!doctype html>
   }
 
   function groupThreads(runs) {
-    const map = new Map();
+    // Union runs sharing thread_id, previous_run_id, or handoff_from_run_id into one continuous timeline
+    const parent = new Map();
+    const find = x => {
+      if (!parent.has(x)) parent.set(x, x);
+      let root = x;
+      while (parent.get(root) !== root) root = parent.get(root);
+      let cur = x;
+      while (parent.get(cur) !== root) { const next = parent.get(cur); parent.set(cur, root); cur = next; }
+      return root;
+    };
+    const union = (a, b) => {
+      if (!a || !b) return;
+      const ra = find(a), rb = find(b);
+      if (ra !== rb) parent.set(ra, rb);
+    };
+
+    const byThread = new Map();
+    const runIds = new Set(runs.map(r => r.id));
     for (const r of runs) {
-      const key = r.thread_id || ('run:' + r.id);
-      if (!map.has(key)) map.set(key, { key, thread_id: r.thread_id, runs: [] });
-      map.get(key).runs.push(r);
+      find(r.id);
+      if (r.thread_id) {
+        if (byThread.has(r.thread_id)) union(r.id, byThread.get(r.thread_id));
+        else byThread.set(r.thread_id, r.id);
+      }
+      if (r.previous_run_id && runIds.has(r.previous_run_id)) union(r.id, r.previous_run_id);
+      if (r.handoff_from_run_id && runIds.has(r.handoff_from_run_id)) union(r.id, r.handoff_from_run_id);
     }
+
+    const groups = new Map();
+    for (const r of runs) {
+      const root = find(r.id);
+      if (!groups.has(root)) groups.set(root, []);
+      groups.get(root).push(r);
+    }
+
     const threads = [];
-    for (const t of map.values()) {
-      t.runs.sort((a, b) => (a.started_at || '').localeCompare(b.started_at || ''));
-      const latest = t.runs[t.runs.length - 1];
-      t.latest = latest;
-      t.updated_at = latest.finished_at || latest.started_at || '';
-      threads.push(t);
+    for (const [root, list] of groups.entries()) {
+      list.sort((a, b) => (a.started_at || '').localeCompare(b.started_at || ''));
+      const latest = list[list.length - 1];
+      const latestThreadId = [...list].reverse().find(x => x.thread_id)?.thread_id || null;
+      const hasHandoff = list.some(x => Boolean(x.handoff_from_run_id));
+      threads.push({
+        key: latestThreadId || ('group:' + root),
+        thread_id: latestThreadId,
+        has_handoff: hasHandoff,
+        runs: list,
+        latest,
+        updated_at: latest.finished_at || latest.started_at || ''
+      });
     }
     threads.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return threads;
@@ -766,8 +815,16 @@ const HTML_PAGE = `<!doctype html>
     details.forEach((d, idx) => {
       const card = el('div', 'round-card');
       const divText = 'Round ' + (idx + 1) + ' · ' + d.mode + ' · ' + (d.launcher_kind || '?') +
+        (d.model ? ' · ' + d.model : '') +
+        (d.reasoning ? ' (' + d.reasoning + ')' : '') +
         ' · ' + d.id.slice(0, 8) + (d.started_at ? ' · ' + d.started_at.replace('T', ' ').slice(0, 19) : '');
       card.appendChild(el('div', 'round-divider', divText));
+
+      if (d.handoff_from_run_id) {
+        card.appendChild(el('div', 'notice',
+          '🔄 换号 / 跨线程交接：承接自 run ' + d.handoff_from_run_id.slice(0, 8) +
+          (d.thread_id ? ' → 新线程 ' + d.thread_id.slice(0, 13) + '…' : '')));
+      }
 
       // Antigravity task bubble
       const agy = el('div', 'bubble agy');
@@ -928,13 +985,13 @@ const HTML_PAGE = `<!doctype html>
           const { value, done } = await reader.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
-          const frames = buf.split('\\n\\n');
+          const frames = buf.split('\n\n');
           buf = frames.pop() || '';
           for (const frame of frames) {
-            const dataLines = frame.split('\\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim());
+            const dataLines = frame.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim());
             if (!dataLines.length) continue;
             try {
-              const payload = JSON.parse(dataLines.join('\\n'));
+              const payload = JSON.parse(dataLines.join('\n'));
               if (payload.type === 'projects') {
                 projects = payload.projects || [];
                 renderProjectSelector();
