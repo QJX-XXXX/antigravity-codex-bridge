@@ -2,7 +2,7 @@
 
 适用于 **Antigravity 主控 + OpenAI Codex CLI (`codex exec`)** 单目录协作，支持 Windows（PowerShell 5.1+）、macOS、Linux、Node.js 22+、Git 与已验证版本 `codex-cli 0.154.0`（其他版本请先跑回归测试与小任务自测）。零 npm 依赖。
 
-必须在**已有至少一次 `HEAD` 提交的具名本地分支**上，从**主 Git 仓库根目录**运行（自动拦截 Git Worktree、游离 HEAD 与 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` 环境变量覆盖）。若项目位于仓库子目录，任务书里的路径一律从仓库根目录算起。
+必须在**已有至少一次 `HEAD` 提交的具名本地分支**上，从**Git 工作区根目录**运行（默认仅允许主工作区，自动拦截游离 HEAD、子模块与 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR` 环境变量覆盖）。对于**非 Unity 轻量项目**，若已预先创建独立 Git linked worktree，可显式传 `--allow-worktree` 在该 worktree 根目录运行（`handoff` 同样支持 `--allow-worktree handoff`）；Unity 项目（含子目录嵌套工程）始终硬禁止 worktree。若项目位于仓库子目录，任务书里的路径一律从仓库根目录算起。
 
 ## 前置安全条件（必读）
 

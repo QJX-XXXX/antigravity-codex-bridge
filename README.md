@@ -7,7 +7,7 @@
 ## 核心特点
 
 - **按需激活，低干扰**：封装为标准 Antigravity Skill（`codex-worker`），仅在用户明确委派或项目规则开启协作时加载（用户禁止指令始终优先），不污染普通对话与全局提示词。
-- **单目录安全，适配符合前置要求的 Unity 与通用 Git 主仓库**：硬拦截 Git Worktree、游离 HEAD 与外部 `GIT_DIR` 覆盖，在当前具名本地分支以单写者秩序工作，保护 Unity `Library/` 缓存与唯一 Editor / MCP 连接；同时支持 Web 前端、Node.js、微信小游戏等项目。
+- **分级工作区安全，兼顾 Unity 单目录与轻量项目 Worktree**：默认强制在主仓库具名本地分支以单写者秩序工作；对 Unity 项目（含子目录嵌套 Unity 工程）硬禁止 Git Worktree，保护 `Library/` 缓存与唯一 Editor / MCP 连接；对 Web 前端、Node.js、后端等轻量项目，支持在预建的独立 linked worktree 中显式通过 `--allow-worktree` 隔离运行（每个物理工作区独立持锁），同时始终禁止 Codex 在执行中自行新建或切换 worktree。
 - **前台阻塞优先，兼容宿主异步唤醒**：`run.mjs` 默认前台阻塞运行，直接配合支持后台任务自动唤醒的宿主（如 Antigravity）；结束后向 stdout 输出完整 JSON 摘要（含 `integrity_ok` 与解析后的 `result`），同时保留 `--detach` 供人工终端后台调用。
 - **零依赖确定性包装器**：单文件 Node.js（ESM）封装 UTF-8 stdin 投喂（避免任务正文经过 shell 参数转义）、全局优先直连原生 `codex.exe` / `codex` 二进制、`active.lock` + `worker.claim` 双重防重入、Windows 孙进程管道有界排空与截断观测、`--output-schema` 校验及项目外日志落盘；不做脆弱的错误文案正则状态机，所有原始异常透传主控。
 - **双 Agent 对话可视化（无黑盒）**：前台执行时通过 `stderr` 实时输出精简进度流（不污染 `stdout` 纯净 JSON），每轮自动生成安全有界的 Markdown 对话实录 `transcript.md`，并提供零依赖只读本地实时看板 `scripts/monitor.mjs`（按项目与 `thread_id` 自动串联多轮对话，支持 SSE 实时直播与一键复制 `codex resume`）。
@@ -108,6 +108,10 @@ node ~/.gemini/config/skills/codex-worker/run.mjs write /path/to/task.md
 
 # 续接上一轮对话线程（自动校验仓库、分支、完整性并提取 thread_id）
 node ~/.gemini/config/skills/codex-worker/run.mjs write /path/to/followup.md "$PREV_RUN_UUID"
+
+# 非 Unity 轻量项目：在预先创建的 Git linked worktree 中显式隔离运行（Unity 项目始终硬拦截）
+node ~/.gemini/config/skills/codex-worker/run.mjs --allow-worktree write /path/to/task.md
+node ~/.gemini/config/skills/codex-worker/run.mjs --allow-worktree handoff "$STOPPED_RUN_UUID" /path/to/handoff.md
 
 # 手动终端后台运行（立即返回回执 JSON）
 node ~/.gemini/config/skills/codex-worker/run.mjs --detach review /path/to/task.md

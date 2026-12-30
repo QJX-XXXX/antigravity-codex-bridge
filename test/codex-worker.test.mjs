@@ -994,3 +994,92 @@ process.stdin.on('end', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('run.mjs: --allow-worktree allows non-Unity linked worktree, blocks nested Unity & sibling-tree leaks, and isolates locks (v0.3.0)', async () => {
+    const tmp = makeTempDir('cw-wt-');
+    try {
+        const repoDir = initTempGitRepo(tmp, 'main-repo');
+        const stateDir = path.join(tmp, 'state');
+        const wtDir = path.join(tmp, 'wt-feat');
+        execFileSync('git', ['worktree', 'add', '-b', 'feat-wt', wtDir, 'HEAD'], { cwd: repoDir, windowsHide: true });
+
+        const taskPath = path.join(tmp, 'task.md');
+        fs.writeFileSync(taskPath, 'Worktree task', 'utf8');
+
+        const mockOk = writeMockScript(tmp, 'mock-wt.mjs', `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const outFile = args[args.indexOf('-o') + 1];
+const tid = process.env.MOCK_TID || 'eeeeeeee-1111-4222-8333-777777777777';
+process.stdin.resume();
+process.stdin.on('end', () => {
+    setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: tid }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'turn.completed' }) + '\\n');
+        fs.writeFileSync(outFile, JSON.stringify({
+            status: 'ready_for_review', summary: 'wt ok', changed_files: [],
+            tests: [], blocked_questions: [], remaining: []
+        }));
+    }, 200);
+});
+`);
+
+        const env = stateEnv(stateDir, { CODEX_WORKER_BIN: mockOk });
+
+        // 1. Without --allow-worktree -> still rejected by default
+        assert.notEqual(runNode(runScript, ['review', taskPath], { cwd: wtDir, env }).status, 0);
+
+        // 2. With --allow-worktree on non-Unity linked worktree -> succeeds!
+        const wtRun = runNode(runScript, ['--allow-worktree', 'review', taskPath], { cwd: wtDir, env });
+        assert.equal(wtRun.status, 0, wtRun.stderr);
+        const wtJson = JSON.parse(wtRun.stdout);
+        assert.equal(wtJson.integrity_ok, true);
+        assert.equal(wtJson.worktree_kind, 'linked');
+        assert.ok(wtJson.repository_key && wtJson.git_dir);
+
+        // 3. Handoff output into sibling primary worktree MUST be rejected!
+        const leakOut = path.join(repoDir, 'leaked-handoff.md');
+        const leakRes = runNode(runScript, ['--allow-worktree', 'handoff', wtJson.id, leakOut], { cwd: wtDir, env });
+        assert.notEqual(leakRes.status, 0);
+        assert.ok(!fs.existsSync(leakOut));
+
+        // 4. Handoff output outside all worktrees succeeds with --allow-worktree
+        const safeOut = path.join(tmp, 'wt-handoff.md');
+        const okHandoff = runNode(runScript, ['--allow-worktree', 'handoff', wtJson.id, safeOut], { cwd: wtDir, env });
+        assert.equal(okHandoff.status, 0, okHandoff.stderr);
+        assert.ok(fs.existsSync(safeOut));
+
+        // 5. Parallel execution across main repo and linked worktree succeeds (independent per-worktree locks)
+        const runAsync = (cwd, args) => new Promise(resolve => {
+            const p = spawn(process.execPath, [runScript, ...args], {
+                cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+            });
+            let out = '';
+            p.stdout.on('data', d => { out += d; });
+            p.on('close', code => resolve({ code, out }));
+        });
+        const [mainRes, linkedRes] = await Promise.all([
+            runAsync(repoDir, ['review', taskPath]),
+            runAsync(wtDir, ['--allow-worktree', 'review', taskPath])
+        ]);
+        assert.equal(mainRes.code, 0);
+        assert.equal(linkedRes.code, 0);
+
+        // 6. Nested Unity project inside repo -> worktree MUST be forbidden even with --allow-worktree!
+        const unityRepo = initTempGitRepo(tmp, 'unity-nested');
+        fs.mkdirSync(path.join(unityRepo, 'Client', 'ProjectSettings'), { recursive: true });
+        fs.mkdirSync(path.join(unityRepo, 'Client', 'Packages'), { recursive: true });
+        fs.writeFileSync(path.join(unityRepo, 'Client', 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.0\n');
+        fs.writeFileSync(path.join(unityRepo, 'Client', 'Packages', 'manifest.json'), '{}\n');
+        execFileSync('git', ['add', 'Client'], { cwd: unityRepo, windowsHide: true });
+        execFileSync('git', ['commit', '-m', 'add nested unity project'], { cwd: unityRepo, windowsHide: true });
+
+        const unityWt = path.join(tmp, 'unity-wt');
+        execFileSync('git', ['worktree', 'add', '-b', 'u-wt', unityWt, 'HEAD'], { cwd: unityRepo, windowsHide: true });
+        const unityRes = runNode(runScript, ['--allow-worktree', 'review', taskPath], { cwd: unityWt, env });
+        assert.notEqual(unityRes.status, 0);
+        assert.ok(unityRes.stderr.includes('Unity'), `Expected Unity rejection error, got: ${unityRes.stderr}`);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

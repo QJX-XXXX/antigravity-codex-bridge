@@ -267,6 +267,7 @@ function scanProjects(runsRoot, allowedKey) {
         runDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
         let projectRootLabel = null;
+        let projectWorktreeKind = null;
         let activeCount = 0;
         const runsSummary = [];
 
@@ -281,6 +282,8 @@ function scanProjects(runsRoot, allowedKey) {
 
             const rootStr = exitData?.root || runCfg?.root || null;
             if (!projectRootLabel && typeof rootStr === 'string') projectRootLabel = rootStr;
+            const wtKind = exitData?.worktree_kind || runCfg?.worktree_kind || null;
+            if (!projectWorktreeKind && typeof wtKind === 'string') projectWorktreeKind = wtKind;
 
             const state = deriveRunState(exitData, activeLockId === runId, Boolean(claimData), Boolean(pidData));
             if (state === 'running' || state === 'starting') activeCount += 1;
@@ -324,6 +327,7 @@ function scanProjects(runsRoot, allowedKey) {
             key,
             name: projectRootLabel ? path.basename(projectRootLabel) : key,
             root_display: projectRootLabel || '(unknown)',
+            worktree_kind: projectWorktreeKind || 'primary',
             active_lock_id: activeLockId,
             active_count: activeCount,
             run_count: runsSummary.length,
@@ -726,7 +730,8 @@ const HTML_PAGE = String.raw`<!doctype html>
       selectedProjectKey = projects[0].key;
     }
     for (const p of projects) {
-      const opt = el('option', '', p.name + ' (' + p.run_count + ' 轮' + (p.active_count ? ' · 运行中' : '') + ')');
+      const wtTag = p.worktree_kind === 'linked' ? ' [worktree]' : '';
+      const opt = el('option', '', p.name + wtTag + ' (' + p.run_count + ' 轮' + (p.active_count ? ' · 运行中' : '') + ')');
       opt.value = p.key;
       if (p.key === selectedProjectKey) opt.selected = true;
       projectSelect.appendChild(opt);

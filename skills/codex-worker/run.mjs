@@ -225,6 +225,116 @@ const snapshot = () => [
     'STAGED', git('diff', '--cached', '--no-ext-diff', '--no-textconv', '--stat', '--')
 ].join('\n') + '\n';
 
+function listRegisteredWorktrees() {
+    const raw = git('worktree', 'list', '--porcelain');
+    const paths = [];
+    for (const line of raw.split(/\r?\n/)) {
+        if (line.startsWith('worktree ')) {
+            const p = line.slice('worktree '.length).trim();
+            if (p) {
+                try { paths.push(fs.realpathSync(p)); } catch { paths.push(path.resolve(p)); }
+            }
+        }
+    }
+    return paths;
+}
+
+function detectUnityProject(workspaceRoot) {
+    if (
+        fs.statSync(path.join(workspaceRoot, 'Assets'), { throwIfNoEntry: false })?.isDirectory() &&
+        fs.statSync(path.join(workspaceRoot, 'Packages'), { throwIfNoEntry: false })?.isDirectory() &&
+        fs.statSync(path.join(workspaceRoot, 'ProjectSettings'), { throwIfNoEntry: false })?.isDirectory()
+    ) {
+        return 'root (Assets/Packages/ProjectSettings)';
+    }
+    try {
+        const tree = git('ls-tree', '-r', '--name-only', 'HEAD');
+        const versionPrefixes = new Set();
+        const manifestPrefixes = new Set();
+        for (const rawLine of tree.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (line === 'ProjectSettings/ProjectVersion.txt' || line.endsWith('/ProjectSettings/ProjectVersion.txt')) {
+                versionPrefixes.add(line.slice(0, line.length - 'ProjectSettings/ProjectVersion.txt'.length));
+            } else if (line === 'Packages/manifest.json' || line.endsWith('/Packages/manifest.json')) {
+                manifestPrefixes.add(line.slice(0, line.length - 'Packages/manifest.json'.length));
+            }
+        }
+        for (const prefix of versionPrefixes) {
+            if (manifestPrefixes.has(prefix)) {
+                return prefix ? `nested (${prefix.replace(/\/$/, '')})` : 'root (ProjectSettings/ProjectVersion.txt)';
+            }
+        }
+    } catch { /* ignore */ }
+    return null;
+}
+
+function inspectWorkspace({ allowWorktree = false } = {}) {
+    assert(
+        !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE && !process.env.GIT_COMMON_DIR,
+        'Unset GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, and GIT_COMMON_DIR before running codex-worker'
+    );
+    assert(git('rev-parse', '--is-inside-work-tree') === 'true', 'Not inside a Git working tree');
+    assert(git('rev-parse', '--show-prefix') === '', 'Run from the Git working tree root');
+    const toplevel = fs.realpathSync(git('rev-parse', '--show-toplevel'));
+    assert(normalizeForCompare(toplevel) === normalizeForCompare(root),
+        'Current working directory does not match Git working tree root');
+
+    const superproject = git('rev-parse', '--show-superproject-working-tree');
+    assert(!superproject, 'Git submodules are not supported by codex-worker');
+
+    const gitDirReal = fs.realpathSync(git('rev-parse', '--absolute-git-dir'));
+    const commonDirReal = fs.realpathSync(git('rev-parse', '--path-format=absolute', '--git-common-dir'));
+    const dotGitStat = fs.lstatSync(path.join(root, '.git'), { throwIfNoEntry: false });
+    assert(dotGitStat, 'Missing .git entry at working tree root');
+
+    const registeredWorktrees = listRegisteredWorktrees();
+    let worktreeKind;
+    if (dotGitStat.isDirectory() && normalizeForCompare(gitDirReal) === normalizeForCompare(commonDirReal)) {
+        worktreeKind = 'primary';
+    } else if (dotGitStat.isFile() && normalizeForCompare(gitDirReal) !== normalizeForCompare(commonDirReal)) {
+        const isRegistered = registeredWorktrees.some(wt => normalizeForCompare(wt) === normalizeForCompare(root));
+        assert(isRegistered, 'Unrecognized .git file layout (not a registered Git linked worktree)');
+        worktreeKind = 'linked';
+    } else {
+        throw new Error('Unsupported Git repository layout (separate-git-dir or malformed .git)');
+    }
+
+    const head = headRev();
+    const currentBranch = branch();
+    const unitySignal = detectUnityProject(root);
+
+    if (worktreeKind === 'linked') {
+        assert(!unitySignal, `Git worktrees are forbidden for Unity projects (detected ${unitySignal})`);
+        assert(allowWorktree,
+            'Git linked worktrees require explicit --allow-worktree (only supported for non-Unity projects)');
+    }
+
+    const repositoryKey = createHash('sha256')
+        .update(win ? commonDirReal.toLowerCase() : commonDirReal)
+        .digest('hex')
+        .slice(0, 20);
+
+    return {
+        root,
+        branch: currentBranch,
+        head,
+        worktree_kind: worktreeKind,
+        git_dir: gitDirReal,
+        git_common_dir: commonDirReal,
+        repository_key: repositoryKey,
+        protected_dirs: [root, gitDirReal, commonDirReal, ...registeredWorktrees]
+    };
+}
+
+function assertOutsideProtectedDirs(targetPath, protectedDirs, label) {
+    const physical = resolveNearestRealpath(targetPath);
+    for (const dir of protectedDirs) {
+        assert(!isInsideOrEqual(dir, physical),
+            `${label} must be outside all repository worktrees and Git metadata dirs: ${physical}`);
+    }
+}
+
 function isUsableBinary(filePath, isJs) {
     try {
         if (!path.isAbsolute(filePath)) return false;
@@ -320,7 +430,7 @@ function conforms(v, s) {
         s.required.every(k => Object.hasOwn(v, k) && conforms(v[k], s.properties[k]));
 }
 
-function buildHandoffMarkdown(runId) {
+function buildHandoffMarkdown(runId, ws) {
     assert(uuid.test(runId), 'Invalid run UUID for handoff');
     const file = fileFor(runId);
     const runDir = file('.');
@@ -330,7 +440,14 @@ function buildHandoffMarkdown(runId) {
     const exitData = fs.existsSync(file('exit.json')) ? json(file('exit.json')) : null;
     const resultData = fs.existsSync(file('result.json')) ? json(file('result.json')) : null;
     const origRoot = exitData?.root || runCfg?.root;
-    assert(origRoot === root, 'Handoff source run does not belong to the current repository');
+    const origBranch = exitData?.branch || runCfg?.branch;
+    const origGitDir = exitData?.git_dir || runCfg?.git_dir || null;
+    assert(origRoot === ws.root, 'Handoff source run does not belong to the current working tree');
+    assert(origBranch === ws.branch, `Handoff source branch (${origBranch}) does not match current branch (${ws.branch})`);
+    if (origGitDir) {
+        assert(normalizeForCompare(origGitDir) === normalizeForCompare(ws.git_dir),
+            'Handoff source run belongs to a different Git worktree instance');
+    }
 
     const origTask = fs.existsSync(file('task.md')) ? stripControlChars(read(file('task.md'))).trim() : '';
     const origThreadId = exitData?.thread_id ||
@@ -446,11 +563,10 @@ function loadLocalWorkerConfig() {
 function parseArgs(argv) {
     if (argv[0] === 'dir' && argv.length === 1) return { kind: 'dir' };
     if (argv[0] === '--worker' && argv.length === 2) return { kind: 'worker', id: argv[1] };
-    if (argv[0] === 'handoff' && (argv.length === 2 || argv.length === 3)) {
-        return { kind: 'handoff', runId: argv[1], outFile: argv[2] || null };
-    }
+
     let detach = false;
     let allowFailedResume = false;
+    let allowWorktree = false;
     let progress = 'auto';
     let tier = null;
     let account = null;
@@ -476,6 +592,8 @@ function parseArgs(argv) {
             detach = true;
         } else if (!optionsEnded && arg === '--allow-failed-resume') {
             allowFailedResume = true;
+        } else if (!optionsEnded && arg === '--allow-worktree') {
+            allowWorktree = true;
         } else if (!optionsEnded && (arg === '--progress' || arg.startsWith('--progress='))) {
             const val = readOptVal(arg, '--progress', idxRef);
             assert(VALID_PROGRESS.has(val), `Invalid --progress value: ${val} (expected auto|on|off)`);
@@ -507,9 +625,18 @@ function parseArgs(argv) {
             positional.push(arg);
         }
     }
+
+    if (positional[0] === 'handoff') {
+        assert(positional.length === 2 || positional.length === 3,
+            'Usage: node run.mjs [--allow-worktree] handoff RUN_UUID [OUT_FILE]');
+        assert(!detach && !allowFailedResume && !tier && !account && !model && !reasoning && !profile && !handoffFrom,
+            'handoff only supports --allow-worktree');
+        return { kind: 'handoff', allowWorktree, runId: positional[1], outFile: positional[2] || null };
+    }
+
     const [mode, task, previous, ...extra] = positional;
     assert(VALID_MODES.has(mode) && task && !extra.length,
-        'Usage: node run.mjs [--detach] [--allow-failed-resume] [--progress=auto|on|off] [--tier light|standard|deep] [--account NAME] [--model M] [--reasoning|--effort low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
+        'Usage: node run.mjs [--detach] [--allow-worktree] [--allow-failed-resume] [--progress=auto|on|off] [--tier light|standard|deep] [--account NAME] [--model M] [--reasoning|--effort low|medium|high|xhigh] [--profile P] [--codex-home DIR] [--handoff-from RUN_UUID] [--] review|write|write-auto TASK_UTF8 [PREVIOUS_RUN_UUID] | node run.mjs [--allow-worktree] handoff RUN_UUID [OUT_FILE] | node run.mjs dir');
     assert(!(handoffFrom && previous !== undefined),
         '--handoff-from starts a fresh thread and cannot be combined with PREVIOUS_RUN_UUID resume');
 
@@ -533,7 +660,7 @@ function parseArgs(argv) {
         assert(!isInsideOrEqual(root, resolveNearestRealpath(codexHome)),
             `CODEX_HOME must be outside the repository: ${codexHome}`);
     }
-    return { kind: 'run', detach, allowFailedResume, progress, tier, account, model, reasoning, profile, codexHome, handoffFrom, mode, task, previous };
+    return { kind: 'run', detach, allowFailedResume, allowWorktree, progress, tier, account, model, reasoning, profile, codexHome, handoffFrom, mode, task, previous };
 }
 
 function writeAllSync(fd, buf) {
@@ -592,6 +719,9 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
         dir: file('.'),
         root,
         branch: cfg.branch,
+        worktree_kind: cfg.worktree_kind || 'primary',
+        repository_key: cfg.repository_key || null,
+        git_dir: cfg.git_dir || null,
         head_before: cfg.head || null,
         head_after: null,
         mode: cfg.mode,
@@ -633,11 +763,15 @@ async function executeWorker(id, { progressEnabled = false } = {}) {
     const traceEvents = [];
 
     try {
-        assert(root === cfg.root && branch() === cfg.branch, 'Workspace root or branch changed before worker start');
-        const currentHead = headRev();
-        out.head_before = currentHead;
+        const ws = inspectWorkspace({ allowWorktree: cfg.worktree_kind === 'linked' });
+        assert(ws.root === cfg.root && ws.branch === cfg.branch, 'Workspace root or branch changed before worker start');
+        if (cfg.git_dir) {
+            assert(normalizeForCompare(ws.git_dir) === normalizeForCompare(cfg.git_dir),
+                'Git directory identity changed before worker start');
+        }
+        out.head_before = ws.head;
         if (cfg.head) {
-            assert(currentHead === cfg.head, 'Git HEAD changed before worker start');
+            assert(ws.head === cfg.head, 'Git HEAD changed before worker start');
         }
         fs.writeFileSync(file('before.txt'), snapshot());
 
@@ -948,15 +1082,12 @@ const cmd = parseArgs(process.argv.slice(2));
 if (cmd.kind === 'dir') {
     console.log(home);
 } else if (cmd.kind === 'handoff') {
-    assert(!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE,
-        'Unset GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE before running codex-worker');
-    assert(git('rev-parse', '--show-prefix') === '' && fs.statSync('.git', { throwIfNoEntry: false })?.isDirectory(),
-        'Run in the primary Git repository root (Git worktrees are not supported)');
-    const md = buildHandoffMarkdown(cmd.runId);
+    const ws = inspectWorkspace({ allowWorktree: cmd.allowWorktree });
+    assertOutsideProtectedDirs(home, ws.protected_dirs, 'Run state directory');
+    const md = buildHandoffMarkdown(cmd.runId, ws);
     if (cmd.outFile) {
         const outAbs = path.resolve(cmd.outFile);
-        assert(!isInsideOrEqual(root, resolveNearestRealpath(outAbs)),
-            `Handoff output file must be outside the repository: ${outAbs}`);
+        assertOutsideProtectedDirs(outAbs, ws.protected_dirs, 'Handoff output file');
         fs.mkdirSync(path.dirname(outAbs), { recursive: true });
         fs.writeFileSync(outAbs, md, 'utf8');
         console.log(JSON.stringify({
@@ -969,19 +1100,17 @@ if (cmd.kind === 'dir') {
         process.stdout.write(md);
     }
 } else {
-    assert(!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_INDEX_FILE,
-        'Unset GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE before running codex-worker');
-
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
 
     if (cmd.kind === 'worker') {
         assert(uuid.test(cmd.id), 'Invalid worker run id');
         await executeWorker(cmd.id);
     } else {
-        assert(git('rev-parse', '--show-prefix') === '' && fs.statSync('.git', { throwIfNoEntry: false })?.isDirectory(),
-            'Run in the primary Git repository root (Git worktrees are not supported)');
-        const currentHead = headRev();
-        const currentBranch = branch();
+        const ws = inspectWorkspace({ allowWorktree: cmd.allowWorktree });
+        assertOutsideProtectedDirs(home, ws.protected_dirs, 'Run state directory');
+        if (cmd.codexHome) {
+            assertOutsideProtectedDirs(cmd.codexHome, ws.protected_dirs, 'CODEX_HOME');
+        }
         const spec = read(cmd.task);
         assert(spec.trim() && !spec.includes('\0'), 'Expected a non-empty UTF-8 task file');
 
@@ -990,9 +1119,12 @@ if (cmd.kind === 'dir') {
         const file = fileFor(id);
         const config = {
             id,
-            root,
-            branch: currentBranch,
-            head: currentHead,
+            root: ws.root,
+            branch: ws.branch,
+            head: ws.head,
+            worktree_kind: ws.worktree_kind,
+            repository_key: ws.repository_key,
+            git_dir: ws.git_dir,
             mode: cmd.mode,
             cli: resolvedCli.argv,
             launcher_kind: resolvedCli.launcher_kind,
@@ -1012,7 +1144,13 @@ if (cmd.kind === 'dir') {
             const srcMeta = fs.existsSync(path.join(srcDir, 'exit.json'))
                 ? json(path.join(srcDir, 'exit.json'))
                 : json(path.join(srcDir, 'run.json'));
-            assert(srcMeta.root === root, 'Handoff source run does not belong to the current repository');
+            assert(srcMeta.root === ws.root, 'Handoff source run does not belong to the current working tree');
+            assert(srcMeta.branch === ws.branch,
+                `Handoff source branch (${srcMeta.branch}) does not match current branch (${ws.branch})`);
+            if (srcMeta.git_dir) {
+                assert(normalizeForCompare(srcMeta.git_dir) === normalizeForCompare(ws.git_dir),
+                    'Handoff source run belongs to a different Git worktree instance');
+            }
             config.handoff_from_run_id = cmd.handoffFrom;
         }
 
@@ -1021,12 +1159,13 @@ if (cmd.kind === 'dir') {
             const prev = json(path.join(home, cmd.previous, 'exit.json'));
             assert(
                 prev.id === cmd.previous &&
-                prev.root === root &&
-                prev.branch === config.branch &&
+                prev.root === ws.root &&
+                prev.branch === ws.branch &&
+                (!prev.git_dir || normalizeForCompare(prev.git_dir) === normalizeForCompare(ws.git_dir)) &&
                 uuid.test(prev.thread_id) &&
                 prev.thread_match === true &&
                 prev.same_branch === true,
-                'Invalid prior run, branch, or thread'
+                'Invalid prior run, branch, worktree, or thread'
             );
             const prevHealthy = typeof prev.integrity_ok === 'boolean'
                 ? prev.integrity_ok

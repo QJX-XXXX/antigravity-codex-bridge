@@ -14,7 +14,12 @@ description: "仅供 Antigravity 主控在用户明确要求委派 Codex（例�
 
 ## 2. 交接前检查（通用）
 
-1. **单目录与单写者**：只在当前项目 Git 主目录的具名本地分支上工作（需已有至少一次 `HEAD` 提交，且未设置 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE`）。禁用 `git worktree`、项目副本、并行写入及自动 `git commit` / `git push`。双方均不切分支、不篡改 Git 暂存区、不丢弃原有改动。
+1. **工作区与单写者边界（含 Worktree 策略）**：
+   - 默认在目标项目 Git 主工作区的具名本地分支上工作（需已有至少一次 `HEAD` 提交，且未设置 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR`）。
+   - **区分两种 Worktree 场景**：
+     - **外部预建 worktree（非 Unity 项目可选）**：对于 Web、Node.js、后端、小工具等轻量项目，用户或主控预先创建好独立 Git linked worktree 后，可显式传 `--allow-worktree` 在该 worktree 根目录运行 `run.mjs`（每个物理工作区独立持锁，支持跨 worktree 并行，但共享端口/数据库/外部资源仍由主控协调）。
+     - **Unity 项目始终禁止 worktree**：无论根目录或子目录嵌套 Unity 工程，`run.mjs` 均硬拦截 worktree（不可被 `--allow-worktree` 绕过），以保护 `Library/` 缓存与唯一 Editor / MCP 连接。
+     - **Codex 内部自建 worktree 始终禁止**：绝不允许 Codex 自身执行 `git worktree add` 或 `codex exec --worktree`，也不允许切分支、篡改 Git 暂存区、丢弃原有改动或自动 `git commit` / `git push`。
 2. **工具与沙箱前置检查**：`review`（`--sandbox read-only`）仅限制 Codex 本地 shell 的文件系统写入，**不会自动隔离 Codex 已配置的写入型 MCP Server 或外部服务**。执行任务前务必确认 Codex 侧未挂载与当前任务边界冲突的写入型工具（尤其是 Unity MCP 必须只留给 Antigravity）。
 3. **记录基线**：结束主控自身对仓库的所有写入并确认无其他写入者。记录当前分支、`HEAD`、已暂存/未暂存改动和未跟踪文件；若本轮允许修改的文件已有未提交改动，先明确边界或在项目外备份只读基线（Git 摘要无法单独证明已有脏文件或被忽略文件未被改写）。
 4. **编写项目外任务书**：在系统临时目录（或项目外目录）创建 UTF-8 任务文件（`.md`），明确写出：
@@ -61,6 +66,7 @@ node "<skill-dir>/run.mjs" write "<TASK>" "$PREV_RUN_UUID"
     - `--tier deep`（高推理 `high`）：复杂架构设计、跨模块疑难 Bug、安全/并发深度评审。
   - 仅在用户当次明确指定模型或 Profile 时才临时传 `--model` / `--profile`，严禁修改用户全局 `config.toml`。
   - **子代理沿用 Codex 原生配置**：不额外叠加第二套多 Agent 编排器；只读评审允许 Codex 原生子代理并行探索，写模式须保持单目录、禁用 worktree 并严格遵守可写路径白名单。
+- **外部 Worktree 模式（仅非 Unity 项目）**：在预先建好的独立 Git linked worktree 根目录运行时，显式追加 `--allow-worktree`（`handoff` 同样支持 `--allow-worktree handoff`）；切勿透传为 `codex exec --worktree`，且 Unity 项目始终禁止。
 - **权限模式**：默认只用 `review`（`read-only`）或 `write`（`workspace-write`）。仅在用户明确授权自动审批时才可使用 `write-auto`（`--approve-for-me`），严禁默认扩大权限或改写用户全局配置。
 - **等待期禁令**：Codex 运行期间，主控可做只读分析，但严禁写入目标项目文件、切分支、操作 Unity MCP 或重复派发任务。若进程意外中断留下 `active.lock`，按同目录 `README.md` 排查后再由用户确认清理，严禁私自删锁。
 
